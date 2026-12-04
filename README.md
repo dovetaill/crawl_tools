@@ -534,7 +534,33 @@ obscura-solverr-manage uninstall
 
 BasicAuth 的密码文件使用 bcrypt 哈希保存，但 **HTTP BasicAuth 本身不加密网络传输**。如果 API 通过公网调用，建议至少在 VPS 防火墙和云厂商安全组中仅允许爬虫出口 IP 访问该端口；也可以通过 VPN 或带有效证书的 HTTPS 反向代理访问。不要直接开放内部 `8191` 端口。
 
-### 13.6 测试
+### 13.6 常见问题：认证后 HTTP 500
+
+如果安装器报 `Authenticated health check failed: HTTP 500`，先检查 Nginx 错误日志：
+
+```bash
+sudo tail -n 60 /var/log/nginx/obscura-solverr-error.log
+```
+
+若看到 Nginx 无法读取 `/etc/obscura-solverr/htpasswd`（Permission denied），通常是密码文件的上级目录没有授予 Nginx Worker 遍历权限。修复：
+
+```bash
+NGINX_USER="$(nginx -T 2>/dev/null | awk '$1=="user"{gsub(/;/,"",$2);print $2;exit}')"
+if [ -z "$NGINX_USER" ]; then
+  NGINX_USER="$(ps -eo user=,comm= | awk '$2=="nginx" && $1!="root"{print $1;exit}')"
+fi
+NGINX_USER=${NGINX_USER:-www-data}
+NGINX_GROUP="$(id -gn "$NGINX_USER")"
+sudo chown root:"$NGINX_GROUP" /etc/obscura-solverr
+sudo chmod 0750 /etc/obscura-solverr
+sudo chown root:"$NGINX_GROUP" /etc/obscura-solverr/htpasswd
+sudo chmod 0640 /etc/obscura-solverr/htpasswd
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+之后重试认证健康检查。新安装器已修正此目录权限设置；已安装节点执行上述修复即可，不需要重新安装。
+
+### 13.7 测试
 
 安装器完成后，先在 VPS 本机检查服务和认证：
 
