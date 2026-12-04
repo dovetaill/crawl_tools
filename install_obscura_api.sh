@@ -11,9 +11,9 @@ MANAGER="/usr/local/sbin/obscura-solverr-manage"
 INSTALLER="/usr/local/lib/obscura-solverr/install_obscura_api.sh"
 log(){ echo "[obscura] $*"; }; die(){ echo "[obscura] ERROR: $*" >&2; exit 1; }
 usage(){ echo "Usage: sudo bash install_obscura_api.sh USER [PASSWORD] [PORT]"; echo "Default shared high port: $DEFAULT_PORT (49152-65535). Omit PASSWORD for hidden interactive prompt."; }
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; exit 0; fi
 [[ $(id -u) -eq 0 ]] || die "Run as root or with sudo."
 command -v systemctl >/dev/null || die "systemd is required."
-if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; exit 0; fi
 [[ $# -ge 1 && $# -le 3 ]] || { usage; exit 2; }
 USER_NAME="$1"; PASSWORD="${2:-}"; PORT="${3:-$DEFAULT_PORT}"
 [[ "$USER_NAME" =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || die "Invalid username."
