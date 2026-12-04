@@ -62,6 +62,7 @@ read_password(){
 }
 test_api(){
   local target_url="${1:-https://example.com}" timeout="${2:-30000}" pass tmp unauth auth payload
+  [[ "$timeout" =~ ^[0-9]+$ ]] && (( timeout >= 1000 && timeout <= 300000 )) || die "maxTimeout must be 1000-300000 milliseconds."
   root; load
   read_password "API password: " no-confirm
   pass="$REPLY"
@@ -71,7 +72,7 @@ test_api(){
   [[ "$auth" == "200" ]] || die "Authenticated health check expected 200, got ${auth:-no response}."
   payload="$(python3 -c 'import json,sys; print(json.dumps({"cmd":"request.get","url":sys.argv[1],"maxTimeout":int(sys.argv[2])}))' "$target_url" "$timeout")"
   tmp="$(mktemp)"
-  if ! curl -fsS --max-time $((timeout/1000+200)) -u "$OBSCURA_USER:$pass" -H 'Content-Type: application/json' -d "$payload" "http://127.0.0.1:$OBSCURA_PORT/v1" -o "$tmp"; then
+  if ! curl -fsS --max-time "$((timeout/1000+60))" -u "$OBSCURA_USER:$pass" -H 'Content-Type: application/json' -d "$payload" "http://127.0.0.1:$OBSCURA_PORT/v1" -o "$tmp"; then
     rm -f "$tmp"; die "API request failed; inspect journalctl -u $APP and Nginx error log."
   fi
   python3 - "$tmp" <<'PY'
@@ -102,8 +103,8 @@ Commands:
   status                    Show service and listener status
   start | stop | restart    Control ObscuraSolverr
   logs                      Follow service logs
-  test [URL]                Test auth + request.get (default https://example.com)
-  test-cloudflare [URL]     Test Cloudflare challenge (default https://nowsecure.nl)
+  test [URL] [MS]           Test auth + request.get (default example.com, 30000ms)
+  test-cloudflare [URL] [MS] Test Cloudflare challenge (default nowsecure.nl, 180000ms)
   show-url                  Print public API URL with username/password
   set-credentials [USER]    Change API username/password (password entered hidden)
   set-port PORT             Change public port (49152-65535)
@@ -126,10 +127,10 @@ EOF
     journalctl -u "$APP" -f
     ;;
   test)
-    test_api "${1:-https://example.com}" 30000
+    test_api "${1:-https://example.com}" "${2:-30000}"
     ;;
   test-cloudflare)
-    test_api "${1:-https://nowsecure.nl}" 120000
+    test_api "${1:-https://nowsecure.nl}" "${2:-180000}"
     ;;
   show-url|url)
     root; load
