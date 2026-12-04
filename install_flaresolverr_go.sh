@@ -246,6 +246,7 @@ X_SOCKET="/tmp/.X11-unix/X99"
 X_LOCK="/tmp/.X99-lock"
 APP_BIN="/usr/local/bin/flaresolverr-go"
 mkdir -p /tmp/.X11-unix
+chmod 1777 /tmp/.X11-unix
 rm -f "$X_LOCK" "$X_SOCKET"
 
 /usr/bin/Xvfb ":$DISPLAY_NUM" -screen 0 1920x1080x24 -ac -nolisten tcp &
