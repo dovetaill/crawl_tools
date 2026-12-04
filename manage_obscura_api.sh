@@ -13,7 +13,7 @@ case "$cmd" in
  status) load; echo "Version: $OBSCURA_VERSION | User: $OBSCURA_USER | Port: $OBSCURA_PORT"; systemctl --no-pager status "$APP" || true; ss -ltnp | grep ":$OBSCURA_PORT" || true ;;
  start|stop|restart) root; systemctl "$cmd" "$APP"; [[ $cmd == stop ]] || systemctl reload nginx ;;
  logs) journalctl -u "$APP" -f ;;
- update) root; die "Binary is pinned to v1.2.0; update the installer version and verified checksums before upgrading." ;;
+ update) root; load; INSTALLER=/usr/local/lib/obscura-solverr/install_obscura_api.sh; [[ -x $INSTALLER ]] || die "Installer not found."; echo "Reinstalling pinned $OBSCURA_VERSION; enter the existing shared password to retain credentials."; "$INSTALLER" "$OBSCURA_USER" "" "$OBSCURA_PORT" ;;
  set-credentials)
   root; load; user=${1:-$OBSCURA_USER}; pass=${2:-}; [[ $user =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || die "Invalid username."
   if [[ -z $pass ]]; then read -r -s -p "New password: " pass; echo; read -r -s -p "Confirm: " confirm; echo; [[ $pass == "$confirm" ]] || die "Passwords differ."; fi
