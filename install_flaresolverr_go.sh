@@ -196,7 +196,8 @@ mv -f "$BIN.new" "$BIN"
 getent group "$APP_GROUP" >/dev/null || groupadd --system "$APP_GROUP"
 id "$APP_USER" >/dev/null 2>&1 || useradd --system --gid "$APP_GROUP" --home-dir "$STATE" --create-home --shell /usr/sbin/nologin "$APP_USER"
 install -d -o "$APP_USER" -g "$APP_GROUP" -m 0750 "$STATE" "$STATE/.cache"
-install -d -m 0750 "$ETC" /usr/local/libexec /usr/local/lib/flaresolverr-go
+install -d -m 0750 "$ETC"
+install -d -m 0755 /usr/local/libexec /usr/local/lib/flaresolverr-go
 
 cat > "$CONFIG" <<EOF
 FS_USER=$USERNAME
