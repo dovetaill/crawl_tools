@@ -52,6 +52,9 @@ write_node_info(){
   echo "本机 API 自测（执行后按提示输入密码）："
   printf "curl -sS --max-time 90 -u '%s' -H 'Content-Type: application/json' -d '{\"cmd\":\"request.get\",\"url\":\"https://example.com\",\"maxTimeout\":30000}' 'http://127.0.0.1:%s/v1'\n" "$USER_NAME" "$PORT"
   echo
+  echo "Cloudflare challenge self-test (recommended maxTimeout=180000ms; outer curl timeout=240s):"
+  printf "curl -sS --max-time 240 -u '%s' -H 'Content-Type: application/json' -d '{\\"cmd\\":\\"request.get\\",\\"url\\":\\"https://nowsecure.nl\\",\\"maxTimeout\\":180000}' 'http://127.0.0.1:%s/v1'\\n" "$USER_NAME" "$PORT"
+  echo
   if [[ "$public_ip" == "<PUBLIC_IP>" ]]; then
     log "Could not discover the public IPv4 address. Replace <PUBLIC_IP> with this VPS public IP."
   else
