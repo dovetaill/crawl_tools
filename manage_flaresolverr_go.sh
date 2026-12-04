@@ -123,7 +123,7 @@ health_checks(){
   echo "Health checks passed: unauthenticated=401, authenticated=200."
 }
 api_test(){
-  local target="$1" timeout_ms="$2" netrc="$3" response payload elapsed
+  local target="$1" timeout_ms="$2" netrc="$3" response payload elapsed rc
   [[ "$timeout_ms" =~ ^[0-9]+$ ]] && (( timeout_ms >= 1000 && timeout_ms <= 300000 )) || die "maxTimeout must be 1000-300000 milliseconds."
   response="$(mktemp)"
   payload="$(python3 -c 'import json,sys; print(json.dumps({"cmd":"request.get","url":sys.argv[1],"maxTimeout":int(sys.argv[2])}))' "$target" "$timeout_ms")"
@@ -135,7 +135,7 @@ api_test(){
     rm -f "$response"
     die "API request failed or client timeout elapsed. Inspect: journalctl -u $APP -n 100"
   fi
-  python3 - "$response" "$elapsed" <<'PY'
+  if python3 - "$response" "$elapsed" <<'PY'
 import json,sys
 path,elapsed=sys.argv[1],sys.argv[2]
 try:
@@ -159,32 +159,11 @@ print("Cookie names:",", ".join(sorted({str(c.get("name","")) for c in cookies i
 if isinstance(sol.get("status"),int) and not (200 <= sol["status"] < 400):
     raise SystemExit("The solver returned a non-success target HTTP status.")
 PY
-  local rc=0
-  if ! python3 - "$response" "$elapsed" <<'PY'
-import json,sys
-path,elapsed=sys.argv[1],sys.argv[2]
-try:
-    data=json.load(open(path,encoding="utf-8"))
-except Exception as exc:
-    raise SystemExit(f"Response was not valid JSON: {exc}")
-if data.get("status") != "ok":
-    raise SystemExit("Solver returned status=error: "+str(data.get("message","unknown error")))
-sol=data.get("solution") or {}
-start=data.get("startTimestamp")
-end=data.get("endTimestamp")
-duration=(end-start) if isinstance(start,(int,float)) and isinstance(end,(int,float)) else None
-print("API status: OK")
-print("Target HTTP status:",sol.get("status","unknown"))
-print("Client elapsed: %.3f s" % float(elapsed))
-if duration is not None:
-    print("Solver elapsed: %.0f ms" % duration)
-cookies=sol.get("cookies") or []
-print("Cookie count:",len(cookies))
-print("Cookie names:",", ".join(sorted({str(c.get("name","")) for c in cookies if isinstance(c,dict)})) or "(none)")
-if isinstance(sol.get("status"),int) and not (200 <= sol["status"] < 400):
-    raise SystemExit("The solver returned a non-success target HTTP status.")
-PY
-  then rc=1; fi
+  then
+    rc=0
+  else
+    rc=$?
+  fi
   rm -f "$response"
   return "$rc"
 }
