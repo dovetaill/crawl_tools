@@ -6,7 +6,20 @@ die(){ echo "[obscura-manage] ERROR: $*" >&2; exit 1; }
 root(){ [[ $(id -u) -eq 0 ]] || die "Run with sudo."; }
 load(){ [[ -r $CONFIG ]] || die "Not installed."; source "$CONFIG"; }
 validport(){ [[ ${1:-} =~ ^[0-9]{5}$ ]] && (( $1 >= 49152 && $1 <= 65535 )); }
-secure_htpasswd(){ local u g; u="$(nginx -T 2>/dev/null | awk '$1=="user"{gsub(/;/,"",$2);print $2;exit}')"; if [[ -n "$u" ]] && id "$u" >/dev/null 2>&1; then g="$(id -gn "$u")"; chown root:"$g" "$HTPASSWD"; chmod 0640 "$HTPASSWD"; else chmod 0644 "$HTPASSWD"; fi; }
+secure_htpasswd(){
+  local u g
+  u="$(nginx -T 2>/dev/null | awk '$1=="user"{gsub(/;/,"",$2);print $2;exit}')"
+  if [[ -z "$u" ]]; then u="$(ps -eo user=,comm= | awk '$2=="nginx" && $1!="root"{print $1;exit}')"; fi
+  if [[ -n "$u" ]] && id "$u" >/dev/null 2>&1; then
+    g="$(id -gn "$u")"
+    chown root:"$g" "$ETC" "$HTPASSWD"
+    chmod 0750 "$ETC"
+    chmod 0640 "$HTPASSWD"
+  else
+    chmod 0755 "$ETC"
+    chmod 0644 "$HTPASSWD"
+  fi
+}
 cmd=${1:-help}; shift || true
 case "$cmd" in
  help|-h|--help) echo "status|start|stop|restart|logs|set-credentials USER [PASSWORD]|set-port PORT|update|uninstall [--yes]" ;;
