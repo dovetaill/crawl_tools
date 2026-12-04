@@ -40,7 +40,7 @@ Public port must be in 49152-65535. Internal API remains on 127.0.0.1:8191.
 EOF
 }
 valid_port(){
-  [[ \${1:-} =~ ^[0-9]{5}$ ]] && (( 10#\${1} >= 49152 && 10#\${1} <= 65535 ))
+  [[ ${1:-} =~ ^[0-9]{5}$ ]] && (( 10#${1} >= 49152 && 10#${1} <= 65535 ))
 }
 get_public_ip(){
   curl -4fsS --connect-timeout 3 --max-time 8 https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true
@@ -50,8 +50,8 @@ urlencode_stdin(){
 }
 netrc_quote(){
   local value="$1"
-  value="\${value//\\/\\\\}"
-  value="\${value//\\"/\\\\\\"}"
+  value="${value//\\/\\\\}"
+  value="${value//\\"/\\\\\\"}"
   printf '"%s"' "$value"
 }
 make_netrc(){
@@ -67,7 +67,7 @@ nginx_worker(){
   if [[ -z "$u" ]]; then
     u="$(ps -eo user=,comm= | awk '$2=="nginx" && $1!="root"{print $1;exit}')"
   fi
-  echo "\${u:-www-data}"
+  echo "${u:-www-data}"
 }
 secure_auth_files(){
   local u g
@@ -114,12 +114,12 @@ print_node_info(){
   log "HTTP BasicAuth does not encrypt traffic; use HTTPS/VPN or restrict source IPs."
 }
 
-if [[ \${1:-} == "--help" || \${1:-} == "-h" ]]; then usage; exit 0; fi
+if [[ ${1:-} == "--help" || ${1:-} == "-h" ]]; then usage; exit 0; fi
 [[ $(id -u) -eq 0 ]] || die "Run as root or with sudo."
 [[ $# -le 2 ]] || { usage; exit 2; }
 
-USERNAME="\${1:-$DEFAULT_USER}"
-PORT="\${2:-$DEFAULT_PORT}"
+USERNAME="${1:-$DEFAULT_USER}"
+PORT="${2:-$DEFAULT_PORT}"
 [[ "$USERNAME" =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || die "Username may contain only letters, digits, dot, underscore and hyphen."
 valid_port "$PORT" || die "Public port must be between 49152 and 65535."
 
@@ -147,7 +147,7 @@ fi
 read -r -s -p "API password for user '$USERNAME': " PASSWORD; echo
 read -r -s -p "Confirm API password: " PASSWORD_CONFIRM; echo
 [[ -n "$PASSWORD" && "$PASSWORD" == "$PASSWORD_CONFIRM" ]] || die "Password is empty or the confirmation does not match."
-(( \${#PASSWORD} >= 12 )) || die "Use an API password of at least 12 characters."
+(( ${#PASSWORD} >= 12 )) || die "Use an API password of at least 12 characters."
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
@@ -337,10 +337,11 @@ server {
 
         proxy_pass http://127.0.0.1:8191;
         proxy_http_version 1.1;
-        proxy_set_header Host \\$host;
-        proxy_set_header X-Real-IP \\$remote_addr;
-        proxy_set_header X-Forwarded-For \\$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \\$scheme;
+        proxy_set_header Host 127.0.0.1;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_connect_timeout 10s;
         proxy_send_timeout 650s;
         proxy_read_timeout 650s;
@@ -385,9 +386,9 @@ for _ in $(seq 1 20); do
   [[ "$CODE" == "401" ]] && break
   sleep 1
 done
-[[ "$CODE" == "401" ]] || die "Unauthenticated health check expected 401, got \${CODE:-no response}."
+[[ "$CODE" == "401" ]] || die "Unauthenticated health check expected 401, got ${CODE:-no response}."
 CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --netrc-file "$TMP/netrc" "http://127.0.0.1:$PORT/health" || true)"
-[[ "$CODE" == "200" ]] || die "Authenticated health check expected 200, got \${CODE:-no response}."
+[[ "$CODE" == "200" ]] || die "Authenticated health check expected 200, got ${CODE:-no response}."
 
 print_node_info
 log "Installed FlareSolverr-Go $VERSION successfully."
