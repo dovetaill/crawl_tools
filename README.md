@@ -479,8 +479,8 @@ sudo bash ./install_obscura_api.sh niuniu 'YOUR_SHARED_PASSWORD' 52783
 远程下载执行：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dovetaill/crawl_tools/master/install_obscura_api.sh -o /tmp/install_obscura_api.sh
-curl -fsSL https://raw.githubusercontent.com/dovetaill/crawl_tools/master/manage_obscura_api.sh -o /tmp/manage_obscura_api.sh
+# PR 尚未合并时，必须从功能分支下载；合并 master 后再改用 master
+curl -fsSL https://raw.githubusercontent.com/dovetaill/crawl_tools/feature/obscura-solverr/install_obscura_api.sh -o /tmp/install_obscura_api.sh
 sudo bash /tmp/install_obscura_api.sh niuniu
 ```
 
@@ -536,7 +536,36 @@ BasicAuth 的密码文件使用 bcrypt 哈希保存，但 **HTTP BasicAuth 本�
 
 ### 13.6 测试
 
+安装器完成后，先在 VPS 本机检查服务和认证：
+
 ```bash
-bash tests/install_obscura_api_test.sh
+sudo systemctl status obscura-solverr --no-pager
+sudo ss -lntp | grep 52783
+
+# 未认证应返回 401
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:52783/health
+
+# 输入密码后应返回 200
+curl -i -u niuniu http://127.0.0.1:52783/health
 ```
+
+再测试 FlareSolverr API 和 Cloudflare challenge：
+
+```bash
+curl -sS --max-time 320 -u niuniu \\
+  -H 'Content-Type: application/json' \\
+  -d '{"cmd":"request.get","url":"https://nowsecure.nl","maxTimeout":120000}' \\
+  http://127.0.0.1:52783/v1
+```
+
+成功时应看到 JSON 中 `status: "ok"`，并在 `solution.cookies` 中看到非空的 `cf_clearance`。如果没有安装 jq，可直接查看原始 JSON。
+
+实时日志：
+
+```bash
+sudo journalctl -u obscura-solverr -f
+sudo tail -f /var/log/nginx/obscura-solverr-error.log
+```
+
+从其他机器访问前，还需要在 VPS 防火墙和云厂商安全组中放行 TCP 52783；建议只允许爬虫出口 IP。
 
