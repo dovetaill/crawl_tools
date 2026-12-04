@@ -1,0 +1,28 @@
+name: FlareSolverr-Go shell checks
+
+on:
+  pull_request:
+    paths:
+      - "install_flaresolverr_go.sh"
+      - "manage_flaresolverr_go.sh"
+      - "tests/install_flaresolverr_go_test.sh"
+      - ".github/workflows/flaresolverr-go-checks.yml"
+  push:
+    branches:
+      - "feature/flaresolverr-go"
+
+permissions:
+  contents: read
+
+jobs:
+  shell-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bash syntax
+        run: |
+          bash -n install_flaresolverr_go.sh
+          bash -n manage_flaresolverr_go.sh
+          bash -n tests/install_flaresolverr_go_test.sh
+      - name: Installer contract tests
+        run: bash tests/install_flaresolverr_go_test.sh
