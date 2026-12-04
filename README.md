@@ -424,3 +424,119 @@ docker network rm aio-proxy-net 2>/dev/null || true
 - 新增 `install.sh` 无参数菜单模式，可直接查看/修改配置与管理服务。
 - Docker 安装策略支持交互确认与参数覆盖（`--yes` / `--update-docker`）。
 - 菜单与交互确认统一为数字输入，兼容低能力终端与移动端 SSH。
+
+---
+
+## 13. ObscuraSolverr 原生部署（低内存 VPS）
+
+除原有 Docker + FlareSolverr 方案外，新增 ObscuraSolverr 原生部署模块。该模块与原来的 `install.sh` 相互独立，不会覆盖或改变已有 FlareSolverr 部署。
+
+### 13.1 架构
+
+```text
+Crawler
+  |
+  | HTTP + BasicAuth
+  v
+Nginx :52783
+  |  bcrypt htpasswd authentication
+  v
+127.0.0.1:8191
+  |
+  v
+ObscuraSolverr (no-render-stealth, systemd)
+```
+
+- ObscuraSolverr：固定使用上游 `Rhevin/obscura-solverr v1.2.0` 的预编译 `no-render-stealth` 二进制。
+- 支持架构：Linux `x86_64/amd64`、`aarch64/arm64`。
+- 运行方式：原生二进制 + systemd，不依赖 Docker。
+- 对外端口：默认统一为高位端口 `52783`，便于多台 VPS 使用相同端口。
+- 内部 API：仅监听 `127.0.0.1:8191`，不直接暴露到公网。
+- 入口认证：Nginx BasicAuth，服务器端使用 bcrypt 哈希保存密码。
+- 资源限制：systemd 设置 `CPUQuota=100%`、`MemoryHigh=640M`、`MemoryMax=768M`，适合 1C1G 节点作为起始配置。
+
+如果某台 VPS 的 `52783/tcp` 已被占用，请先选择一个其他的 `49152-65535` 高位端口，再在所有节点统一使用该端口；安装器不会在各节点分别随机端口，以免代理池配置不一致。
+
+### 13.2 安装
+
+在仓库目录执行：
+
+```bash
+chmod +x install_obscura_api.sh manage_obscura_api.sh
+sudo bash ./install_obscura_api.sh niuniu
+```
+
+未提供密码时，安装器会以不回显的方式交互输入并要求确认。多台 VPS 请使用相同用户名、密码和端口。
+
+非交互安装示例：
+
+```bash
+sudo bash ./install_obscura_api.sh niuniu 'YOUR_SHARED_PASSWORD' 52783
+```
+
+注意：将密码作为命令行参数可能进入 Shell 历史或短暂出现在进程参数中；手动部署优先使用交互密码输入。
+
+远程下载执行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dovetaill/crawl_tools/master/install_obscura_api.sh -o /tmp/install_obscura_api.sh
+curl -fsSL https://raw.githubusercontent.com/dovetaill/crawl_tools/master/manage_obscura_api.sh -o /tmp/manage_obscura_api.sh
+sudo bash /tmp/install_obscura_api.sh niuniu
+```
+
+### 13.3 API 调用
+
+入口地址：
+
+```text
+http://<VPS_IP>:52783/v1
+```
+
+FlareSolverr API 示例：
+
+```bash
+curl -u 'niuniu:YOUR_PASSWORD' \\
+  -H 'Content-Type: application/json' \\
+  -X POST \\
+  -d '{"cmd":"request.get","url":"https://example.com","maxTimeout":120000}' \\
+  http://<VPS_IP>:52783/v1
+```
+
+健康检查同样受 BasicAuth 保护：
+
+```bash
+curl -u 'niuniu:YOUR_PASSWORD' http://<VPS_IP>:52783/health
+```
+
+当前上游 API 能力边界：
+
+- 支持：`request.get`、`sessions.create`、`sessions.destroy`、`sessions.list`。
+- 暂不支持：`request.post`。
+- `request.get` 的 `maxTimeout` 最大为 300000ms；Nginx 反代读取超时设置为 310 秒。
+
+### 13.4 管理命令
+
+```bash
+obscura-solverr-manage status
+obscura-solverr-manage start
+obscura-solverr-manage stop
+obscura-solverr-manage restart
+obscura-solverr-manage logs
+obscura-solverr-manage set-credentials NEW_USER
+obscura-solverr-manage set-port 52783
+obscura-solverr-manage update
+obscura-solverr-manage uninstall
+```
+
+`update` 会重新下载并部署当前脚本固定的、经过 SHA256 校验的 `v1.2.0` 版本；升级到其他版本需要先更新安装器中的版本和校验值。
+
+### 13.5 安全说明
+
+BasicAuth 的密码文件使用 bcrypt 哈希保存，但 **HTTP BasicAuth 本身不加密网络传输**。如果 API 通过公网调用，建议至少在 VPS 防火墙和云厂商安全组中仅允许爬虫出口 IP 访问该端口；也可以通过 VPN 或带有效证书的 HTTPS 反向代理访问。不要直接开放内部 `8191` 端口。
+
+### 13.6 测试
+
+```bash
+bash tests/install_obscura_api_test.sh
+```
+
