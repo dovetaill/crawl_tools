@@ -21,3 +21,7 @@ grep -q 'set-port' "$ROOT/manage_obscura_api.sh"
 grep -q 'write_node_info' "$ROOT/install_obscura_api.sh"
 ! grep -q 'docker ' "$ROOT/install_obscura_api.sh"
 echo "ObscuraSolverr installer tests passed."
+
+grep -q '180000' "$ROOT/manage_obscura_api.sh"
+grep -q '300000' "$ROOT/manage_obscura_api.sh"
+grep -q 'maxTimeout' "$ROOT/install_obscura_api.sh"
