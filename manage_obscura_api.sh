@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 APP="obscura-solverr"
+APP_USER="obscura-solverr"
+APP_GROUP="obscura-solverr"
 ETC="/etc/obscura-solverr"
 CONFIG="$ETC/config"
 HTPASSWD="$ETC/htpasswd"
+ENVFILE="$ETC/solverr.env"
+STATE="/var/lib/obscura-solverr"
+BIN="/usr/local/bin/obscura-solverr"
+UNIT="/etc/systemd/system/obscura-solverr.service"
 NGINX_CONF="/etc/nginx/conf.d/obscura-solverr.conf"
 INSTALLER="/usr/local/lib/obscura-solverr/install_obscura_api.sh"
 NODE_FILE="/root/obscura-solverr-node.txt"
