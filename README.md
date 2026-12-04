@@ -514,27 +514,102 @@ curl -u 'niuniu:YOUR_PASSWORD' http://<VPS_IP>:52783/health
 - 暂不支持：`request.post`。
 - `request.get` 的 `maxTimeout` 最大为 300000ms；Nginx 反代读取超时设置为 310 秒。
 
-### 13.4 管理命令
+### 13.4 安装完成后输出节点地址
 
-```bash
-obscura-solverr-manage status
-obscura-solverr-manage start
-obscura-solverr-manage stop
-obscura-solverr-manage restart
-obscura-solverr-manage logs
-obscura-solverr-manage set-credentials NEW_USER
-obscura-solverr-manage set-port 52783
-obscura-solverr-manage update
-obscura-solverr-manage uninstall
+安装成功后会自动检测 VPS 公网 IPv4，并输出可复制的 API URL，格式为：
+
+```text
+http://用户名:URL编码后的密码@公网IP:52783/v1
 ```
 
-`update` 会重新运行本机保存的安装器，重新下载并部署当前固定的、经过 SHA256 校验的 `v1.2.0` 版本；按提示重新输入原密码即可保留相同认证凭据。升级到其他版本需要先更新安装器中的版本和校验值。
+同一份节点信息还会以 root-only 权限保存到：
 
-### 13.5 安全说明
+```text
+/root/obscura-solverr-node.txt
+```
+
+如果公网 IP 检测失败，输出会显示 `<PUBLIC_IP>`，请手动替换。密码中包含 `@`、`:`、`/` 等特殊字符时会进行 URL 编码。
+
+注意：这是带 BasicAuth 的 **FlareSolverr API 地址**，不是普通 HTTP CONNECT 正向代理地址。部分客户端不接受 URL userinfo，此时在客户端分别填写 API URL、用户名和密码。
+
+### 13.5 管理运维命令
+
+安装后提供以下命令（均可用 `sudo` 执行）：
+
+```bash
+sudo obscura-solverr.sh status
+sudo obscura-solverr.sh start
+sudo obscura-solverr.sh stop
+sudo obscura-solverr.sh restart
+sudo obscura-solverr.sh logs
+sudo obscura-solverr.sh show-url
+sudo obscura-solverr.sh test
+sudo obscura-solverr.sh test-cloudflare
+sudo obscura-solverr.sh set-port 52783
+sudo obscura-solverr.sh set-credentials
+sudo obscura-solverr.sh update
+sudo obscura-solverr.sh uninstall
+```
+
+兼容旧命令：`sudo obscura-solverr-manage status`。
+
+- `show-url`：安全提示输入密码，然后重新生成并显示带公网 IP、端口和认证信息的 API URL。
+- `test`：检查未认证是否为 401、认证健康检查是否为 200，再执行 `request.get https://example.com`。
+- `test-cloudflare`：对 `https://nowsecure.nl` 执行挑战测试；该站点结果受目标站防护和出口 IP 信誉影响。
+- `set-credentials`：交互输入新密码，不回显；可选在命令后指定新用户名。
+- `set-port`：修改公网监听端口，范围为 49152-65535，并检查端口冲突。
+- `update`：重新运行本机保存的安装器，重装当前固定且经过 SHA256 校验的 v1.2.0；按提示输入现有密码。
+
+### 13.6 外网访问与防火墙
+
+Nginx 绑定 `0.0.0.0:52783`，支持从外网访问。还必须同时满足：
+
+1. VPS 服务商安全组/云防火墙放行 TCP 52783。
+2. 操作系统本机防火墙放行 TCP 52783。
+3. 不要开放内部端口 8191，它只应监听 `127.0.0.1`。
+
+如果使用 UFW，建议只允许爬虫服务器的公网出口 IP：
+
+```bash
+sudo ufw allow from <CRAWLER_PUBLIC_IP> to any port 52783 proto tcp
+```
+
+临时测试时如确实需要向所有来源开放：
+
+```bash
+sudo ufw allow 52783/tcp
+```
+
+### 13.7 自测命令
+
+本机健康检查（未认证应返回 401）：
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:52783/health
+```
+
+认证健康检查（会提示输入密码，应返回 200）：
+
+```bash
+curl -i -u niuniu http://127.0.0.1:52783/health
+```
+
+API 功能测试：
+
+```bash
+curl -sS --max-time 90 -u niuniu \\
+  -H 'Content-Type: application/json' \\
+  -d '{"cmd":"request.get","url":"https://example.com","maxTimeout":30000}' \\
+  http://127.0.0.1:52783/v1
+```
+
+也可以直接执行管理命令 `sudo obscura-solverr.sh test`。
+
+### 13.8 安全说明
 
 BasicAuth 的密码文件使用 bcrypt 哈希保存，但 **HTTP BasicAuth 本身不加密网络传输**。如果 API 通过公网调用，建议至少在 VPS 防火墙和云厂商安全组中仅允许爬虫出口 IP 访问该端口；也可以通过 VPN 或带有效证书的 HTTPS 反向代理访问。不要直接开放内部 `8191` 端口。
 
-### 13.6 常见问题：认证后 HTTP 500
+### 13.9 常见问题：认证后 HTTP 500
 
 如果安装器报 `Authenticated health check failed: HTTP 500`，先检查 Nginx 错误日志：
 
@@ -560,7 +635,7 @@ sudo nginx -t && sudo systemctl reload nginx
 
 之后重试认证健康检查。新安装器已修正此目录权限设置；已安装节点执行上述修复即可，不需要重新安装。
 
-### 13.7 测试
+### 13.10 测试
 
 安装器完成后，先在 VPS 本机检查服务和认证：
 
