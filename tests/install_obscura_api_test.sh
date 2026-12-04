@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+bash -n "$ROOT/install_obscura_api.sh"; bash -n "$ROOT/manage_obscura_api.sh"
+HELP="$(bash "$ROOT/install_obscura_api.sh" --help)"
+grep -q '52783' <<<"$HELP"; grep -q '49152-65535' <<<"$HELP"
+grep -q 'no-render-stealth' "$ROOT/install_obscura_api.sh"
+grep -q 'auth_basic_user_file' "$ROOT/install_obscura_api.sh"
+grep -q 'proxy_read_timeout 310s' "$ROOT/install_obscura_api.sh"
+grep -q 'MemoryMax=768M' "$ROOT/install_obscura_api.sh"
+grep -q 'CPUQuota=100%' "$ROOT/install_obscura_api.sh"
+grep -q 'set-credentials' "$ROOT/manage_obscura_api.sh"
+grep -q 'set-port' "$ROOT/manage_obscura_api.sh"
+! grep -q 'docker ' "$ROOT/install_obscura_api.sh"
+echo "ObscuraSolverr installer tests passed."
