@@ -30,11 +30,11 @@ root(){ [[ $(id -u) -eq 0 ]] || die "Run with sudo/root."; }
 load(){
   [[ -r "$CONFIG" ]] || die "FlareSolverr-Go is not installed."
   source "$CONFIG"
-  [[ "\${FS_USER:-}" =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || die "Invalid saved API username."
-  valid_port "\${FS_PORT:-}" || die "Invalid saved API port."
+  [[ "${FS_USER:-}" =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || die "Invalid saved API username."
+  valid_port "${FS_PORT:-}" || die "Invalid saved API port."
 }
 valid_port(){
-  [[ \${1:-} =~ ^[0-9]{5}$ ]] && (( 10#\${1} >= 49152 && 10#\${1} <= 65535 ))
+  [[ ${1:-} =~ ^[0-9]{5}$ ]] && (( 10#${1} >= 49152 && 10#${1} <= 65535 ))
 }
 get_public_ip(){
   curl -4fsS --connect-timeout 3 --max-time 8 https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true
@@ -44,8 +44,8 @@ urlencode_stdin(){
 }
 netrc_quote(){
   local value="$1"
-  value="\${value//\\/\\\\}"
-  value="\${value//\\"/\\\\\\"}"
+  value="${value//\\/\\\\}"
+  value="${value//\\"/\\\\\\"}"
   printf '"%s"' "$value"
 }
 make_netrc(){
@@ -56,7 +56,7 @@ make_netrc(){
   chmod 0600 "$file"
 }
 read_password(){
-  local prompt="\${1:-API password: }" confirm_mode="\${2:-confirm}" pass confirm
+  local prompt="${1:-API password: }" confirm_mode="${2:-confirm}" pass confirm
   read -r -s -p "$prompt" pass; echo
   [[ -n "$pass" ]] || die "Password cannot be empty."
   (( ${#pass} >= 12 )) || die "Use a password of at least 12 characters."
@@ -72,7 +72,7 @@ nginx_worker(){
   if [[ -z "$u" ]]; then
     u="$(ps -eo user=,comm= | awk '$2=="nginx" && $1!="root"{print $1;exit}')"
   fi
-  echo "\${u:-www-data}"
+  echo "${u:-www-data}"
 }
 secure_auth_files(){
   local u g
@@ -117,9 +117,9 @@ wait_internal_health(){
 health_checks(){
   local netrc="$1" unauth auth
   unauth="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "http://127.0.0.1:$FS_PORT/health" || true)"
-  [[ "$unauth" == "401" ]] || die "Unauthenticated health check expected 401, got \${unauth:-no response}."
+  [[ "$unauth" == "401" ]] || die "Unauthenticated health check expected 401, got ${unauth:-no response}."
   auth="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --netrc-file "$netrc" "http://127.0.0.1:$FS_PORT/health" || true)"
-  [[ "$auth" == "200" ]] || die "Authenticated health check expected 200, got \${auth:-no response}."
+  [[ "$auth" == "200" ]] || die "Authenticated health check expected 200, got ${auth:-no response}."
   echo "Health checks passed: unauthenticated=401, authenticated=200."
 }
 api_test(){
@@ -127,7 +127,7 @@ api_test(){
   [[ "$timeout_ms" =~ ^[0-9]+$ ]] && (( timeout_ms >= 1000 && timeout_ms <= 300000 )) || die "maxTimeout must be 1000-300000 milliseconds."
   response="$(mktemp)"
   payload="$(python3 -c 'import json,sys; print(json.dumps({"cmd":"request.get","url":sys.argv[1],"maxTimeout":int(sys.argv[2])}))' "$target" "$timeout_ms")"
-  log "Requesting $target (maxTimeout=\${timeout_ms}ms)..."
+  log "Requesting $target (maxTimeout=${timeout_ms}ms)..."
   if ! elapsed="$(curl -sS --connect-timeout 10 --max-time "$((timeout_ms/1000+90))" \
       --netrc-file "$netrc" -H 'Content-Type: application/json' \
       -d "$payload" -o "$response" -w '%{time_total}' \
@@ -187,7 +187,7 @@ download_binary(){
   mv -f "$BIN.new" "$BIN"
   rm -rf "$tmp"
 }
-cmd="\${1:-help}"
+cmd="${1:-help}"
 shift || true
 case "$cmd" in
   help|-h|--help)
@@ -241,8 +241,8 @@ EOF
     ;;
   test-target|test-cloudflare)
     root; load
-    target="\${1:-https://czbooks.net/n/s6kfa8/s6og98fd?chapterNumber=12}"
-    timeout_ms="\${2:-120000}"
+    target="${1:-https://czbooks.net/n/s6kfa8/s6og98fd?chapterNumber=12}"
+    timeout_ms="${2:-120000}"
     read_password "API password: " no-confirm
     netrc="$(mktemp)"
     make_netrc "$netrc" "$FS_USER" "$REPLY"
@@ -252,7 +252,7 @@ EOF
     ;;
   set-credentials)
     root; load
-    new_user="\${1:-$FS_USER}"
+    new_user="${1:-$FS_USER}"
     [[ "$new_user" =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || die "Invalid username."
     read_password "New API password: " confirm
     pass="$REPLY"
@@ -278,7 +278,7 @@ EOF
     ;;
   set-port)
     root; load
-    new_port="\${1:-}"
+    new_port="${1:-}"
     valid_port "$new_port" || die "Port must be 49152-65535."
     if [[ "$new_port" != "$FS_PORT" ]] && ss -ltnH | awk -v p=":$new_port" '$4 ~ (p "$") {f=1} END{exit !f}'; then
       die "Port $new_port is already in use."
