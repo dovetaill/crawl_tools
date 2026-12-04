@@ -1,0 +1,25 @@
+name: ObscuraSolverr shell checks
+
+on:
+  pull_request:
+    paths:
+      - "install_obscura_api.sh"
+      - "manage_obscura_api.sh"
+      - "tests/install_obscura_api_test.sh"
+      - ".github/workflows/obscura-solverr-checks.yml"
+  push:
+    branches:
+      - "feature/obscura-solverr"
+
+jobs:
+  shell-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bash syntax
+        run: |
+          bash -n install_obscura_api.sh
+          bash -n manage_obscura_api.sh
+          bash -n tests/install_obscura_api_test.sh
+      - name: Installer contract tests
+        run: bash tests/install_obscura_api_test.sh
