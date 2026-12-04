@@ -63,7 +63,20 @@ EOF
 chmod 0640 "$ENVFILE"; chown root:"$APP_GROUP" "$ENVFILE"
 printf '%s\n' "$PASSWORD" | htpasswd -B -i -c "$HTPASSWD" "$USER_NAME" >/dev/null
 NGINX_USER="$(nginx -T 2>/dev/null | awk '$1=="user"{gsub(/;/,"",$2);print $2;exit}')"
-if [[ -n "$NGINX_USER" ]] && id "$NGINX_USER" >/dev/null 2>&1; then chown root:"$(id -gn "$NGINX_USER")" "$HTPASSWD"; chmod 0640 "$HTPASSWD"; else chmod 0644 "$HTPASSWD"; fi
+if [[ -z "$NGINX_USER" ]]; then
+  NGINX_USER="$(ps -eo user=,comm= | awk '$2=="nginx" && $1!="root"{print $1;exit}')"
+fi
+if [[ -n "$NGINX_USER" ]] && id "$NGINX_USER" >/dev/null 2>&1; then
+  NGINX_GROUP="$(id -gn "$NGINX_USER")"
+  # Nginx must be able to traverse the parent directory as well as read htpasswd.
+  chown root:"$NGINX_GROUP" "$ETC" "$HTPASSWD"
+  chmod 0750 "$ETC"
+  chmod 0640 "$HTPASSWD"
+else
+  # Fallback for unusual Nginx builds with no identifiable worker account.
+  chmod 0755 "$ETC"
+  chmod 0644 "$HTPASSWD"
+fi
 cat > "$UNIT" <<EOF
 [Unit]
 Description=ObscuraSolverr FlareSolverr-compatible API
