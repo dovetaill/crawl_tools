@@ -71,7 +71,7 @@ test_api(){
   [[ "$auth" == "200" ]] || die "Authenticated health check expected 200, got ${auth:-no response}."
   payload="$(python3 -c 'import json,sys; print(json.dumps({"cmd":"request.get","url":sys.argv[1],"maxTimeout":int(sys.argv[2])}))' "$target_url" "$timeout")"
   tmp="$(mktemp)"
-  if ! curl -fsS --max-time $((timeout/1000+60)) -u "$OBSCURA_USER:$pass" -H 'Content-Type: application/json' -d "$payload" "http://127.0.0.1:$OBSCURA_PORT/v1" -o "$tmp"; then
+  if ! curl -fsS --max-time $((timeout/1000+200)) -u "$OBSCURA_USER:$pass" -H 'Content-Type: application/json' -d "$payload" "http://127.0.0.1:$OBSCURA_PORT/v1" -o "$tmp"; then
     rm -f "$tmp"; die "API request failed; inspect journalctl -u $APP and Nginx error log."
   fi
   python3 - "$tmp" <<'PY'
@@ -103,6 +103,7 @@ Commands:
   start | stop | restart    Control ObscuraSolverr
   logs                      Follow service logs
   test [URL]                Test auth + request.get (default https://example.com)
+  test-cloudflare [URL]     Test Cloudflare challenge (default https://nowsecure.nl)
   show-url                  Print public API URL with username/password
   set-credentials [USER]    Change API username/password (password entered hidden)
   set-port PORT             Change public port (49152-65535)
@@ -170,7 +171,8 @@ EOF
     fi
     cp -a "$NGINX_CONF" "$NGINX_CONF.bak"
     cp -a "$CONFIG" "$CONFIG.bak"
-    sed -i -E "s/^[[:space:]]*listen[[:space:]]+0\.0\.0\.0:[0-9]+;/ listen 0.0.0.0:$new_port;/" "$NGINX_CONF"
+    sed -i -E "s/^[[:space:]]*listen[[:space:]]+[^;]+;/ listen 0.0.0.0:$new_port;/" "$NGINX_CONF"
+    grep -q "listen 0.0.0.0:$new_port;" "$NGINX_CONF" || die "Could not update the Nginx listen directive."
     sed -i "s/^OBSCURA_PORT=.*/OBSCURA_PORT=$new_port/" "$CONFIG"
     if nginx -t && systemctl reload nginx; then
       rm -f "$NGINX_CONF.bak" "$CONFIG.bak" "$NODE_FILE"
