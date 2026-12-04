@@ -1,0 +1,393 @@
+#!/usr/bin/env bash
+# Native FlareSolverr-Go installer for Debian 12/13 and Ubuntu 22.04/24.04.
+set -Eeuo pipefail
+
+VERSION="v0.11.1"
+DEFAULT_USER="niuniu"
+DEFAULT_PORT="52783"
+BRANCH="feature/flaresolverr-go"
+APP="flaresolverr-go"
+APP_USER="flaresolverr-go"
+APP_GROUP="flaresolverr-go"
+ETC="/etc/flaresolverr-go"
+CONFIG="$ETC/node.conf"
+ENVFILE="$ETC/flaresolverr.env"
+HTPASSWD="$ETC/htpasswd"
+STATE="/var/lib/flaresolverr-go"
+BIN="/usr/local/bin/flaresolverr-go"
+WRAPPER="/usr/local/libexec/flaresolverr-go-wrapper"
+UNIT="/etc/systemd/system/flaresolverr-go.service"
+NGINX_CONF="/etc/nginx/conf.d/flaresolverr-go.conf"
+INSTALLER="/usr/local/lib/flaresolverr-go/install_flaresolverr_go.sh"
+MANAGER="/usr/local/sbin/flaresolverr-go.sh"
+NODE_FILE="/root/flaresolverr-go-node.txt"
+
+SHA_AMD64="abbb6d6cd40cff6a88aa3938cea82b9131f847322469e2359f181fa9e550a0c1"
+SHA_ARM64="59b11e0ff9a2724662c3ca1b865b8b555d5012c3b7976028e383a6033a8ec920"
+
+log(){ echo "[flaresolverr-go] $*"; }
+die(){ echo "[flaresolverr-go] ERROR: $*" >&2; exit 1; }
+usage(){
+  cat <<EOF
+Usage: sudo bash install_flaresolverr_go.sh [USERNAME] [PUBLIC_PORT]
+
+Defaults:
+  USERNAME    $DEFAULT_USER
+  PUBLIC_PORT $DEFAULT_PORT
+
+The API password is entered interactively (hidden), never passed on the command line.
+Public port must be in 49152-65535. Internal API remains on 127.0.0.1:8191.
+EOF
+}
+valid_port(){
+  [[ \${1:-} =~ ^[0-9]{5}$ ]] && (( 10#\${1} >= 49152 && 10#\${1} <= 65535 ))
+}
+get_public_ip(){
+  curl -4fsS --connect-timeout 3 --max-time 8 https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true
+}
+urlencode_stdin(){
+  python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read(), safe=""))'
+}
+netrc_quote(){
+  local value="$1"
+  value="\${value//\\/\\\\}"
+  value="\${value//\\"/\\\\\\"}"
+  printf '"%s"' "$value"
+}
+make_netrc(){
+  local file="$1" user="$2" pass="$3"
+  umask 077
+  printf 'machine 127.0.0.1 login %s password %s\n' \
+    "$(netrc_quote "$user")" "$(netrc_quote "$pass")" > "$file"
+  chmod 0600 "$file"
+}
+nginx_worker(){
+  local u
+  u="$(nginx -T 2>/dev/null | awk '$1=="user"{gsub(/;/,"",$2);print $2;exit}')"
+  if [[ -z "$u" ]]; then
+    u="$(ps -eo user=,comm= | awk '$2=="nginx" && $1!="root"{print $1;exit}')"
+  fi
+  echo "\${u:-www-data}"
+}
+secure_auth_files(){
+  local u g
+  u="$(nginx_worker)"
+  id "$u" >/dev/null 2>&1 || die "Cannot identify Nginx worker user: $u"
+  g="$(id -gn "$u")"
+  chown root:"$g" "$ETC" "$HTPASSWD"
+  chmod 0750 "$ETC"
+  chmod 0640 "$HTPASSWD"
+}
+print_node_info(){
+  local public_ip pass_encoded api_url
+  public_ip="$(get_public_ip)"
+  [[ -n "$public_ip" ]] || public_ip="<PUBLIC_IP>"
+  pass_encoded="$(printf '%s' "$PASSWORD" | urlencode_stdin)"
+  api_url="http://$USERNAME:$pass_encoded@$public_ip:$PORT/v1"
+  umask 077
+  {
+    printf 'API_URL=%s\n' "$api_url"
+    printf 'HEALTH_URL=http://%s:%s/health\n' "$public_ip" "$PORT"
+    printf 'USERNAME=%s\nPORT=%s\n' "$USERNAME" "$PORT"
+  } > "$NODE_FILE"
+  chmod 0600 "$NODE_FILE"
+
+  echo
+  echo "========== FlareSolverr-Go 节点信息 =========="
+  echo "FlareSolverr API 地址（含账号密码）："
+  echo "$api_url"
+  echo
+  echo "健康检查：http://$public_ip:$PORT/health"
+  echo "节点信息已保存：$NODE_FILE（仅 root 可读）"
+  echo
+  echo "认证健康检查（会提示输入密码，预期 HTTP 200）："
+  printf "curl -i -u '%s' 'http://127.0.0.1:%s/health'\n" "$USERNAME" "$PORT"
+  echo
+  echo "普通 API 自测："
+  printf "curl -sS --max-time 90 -u '%s' -H 'Content-Type: application/json' -d '{\"cmd\":\"request.get\",\"url\":\"https://example.com\",\"maxTimeout\":30000}' 'http://127.0.0.1:%s/v1'\n" "$USERNAME" "$PORT"
+  echo
+  echo "Cloudflare 目标站自测（按需执行，客户端等待 240 秒）："
+  printf "sudo flaresolverr-go.sh test-target 'https://czbooks.net/n/s6kfa8/s6og98fd?chapterNumber=12' 120000\n"
+  echo
+  log "Nginx binds 0.0.0.0:$PORT. Allow TCP $PORT in the host firewall and VPS provider security group."
+  log "Internal FlareSolverr-Go API stays on 127.0.0.1:8191."
+  log "HTTP BasicAuth does not encrypt traffic; use HTTPS/VPN or restrict source IPs."
+}
+
+if [[ \${1:-} == "--help" || \${1:-} == "-h" ]]; then usage; exit 0; fi
+[[ $(id -u) -eq 0 ]] || die "Run as root or with sudo."
+[[ $# -le 2 ]] || { usage; exit 2; }
+
+USERNAME="\${1:-$DEFAULT_USER}"
+PORT="\${2:-$DEFAULT_PORT}"
+[[ "$USERNAME" =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || die "Username may contain only letters, digits, dot, underscore and hyphen."
+valid_port "$PORT" || die "Public port must be between 49152 and 65535."
+
+if [[ ! -r /etc/os-release ]]; then die "Cannot identify Linux distribution."; fi
+. /etc/os-release
+ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|amd64)
+    ASSET="flaresolverr-go_0.11.1_linux_amd64.tar.gz"
+    SHA="$SHA_AMD64"
+    ;;
+  aarch64|arm64)
+    ASSET="flaresolverr-go_0.11.1_linux_arm64.tar.gz"
+    SHA="$SHA_ARM64"
+    ;;
+  *)
+    die "Unsupported CPU architecture: $ARCH (supported: x86_64, aarch64)."
+    ;;
+esac
+
+if [[ "$ID" != "debian" && "$ID" != "ubuntu" ]]; then
+  die "This installer currently supports Debian and Ubuntu with apt."
+fi
+
+read -r -s -p "API password for user '$USERNAME': " PASSWORD; echo
+read -r -s -p "Confirm API password: " PASSWORD_CONFIRM; echo
+[[ -n "$PASSWORD" && "$PASSWORD" == "$PASSWORD_CONFIRM" ]] || die "Password is empty or the confirmation does not match."
+(( \${#PASSWORD} >= 12 )) || die "Use an API password of at least 12 characters."
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+if [[ "$ID" == "debian" ]]; then
+  apt-get install -y ca-certificates curl nginx apache2-utils python3 chromium xvfb xauth iproute2
+  BROWSER_BIN="$(command -v chromium || true)"
+else
+  if [[ "$ARCH" != "x86_64" && "$ARCH" != "amd64" ]]; then
+    die "Ubuntu ARM64 browser packaging is not validated by this installer; use Debian 12/13 ARM64."
+  fi
+  apt-get install -y ca-certificates curl nginx apache2-utils python3 xvfb xauth iproute2 gnupg
+  install -d -m 0755 /etc/apt/keyrings
+  curl -fsSL https://dl.google.com/linux/linux_signing_key.pub | gpg --dearmor --yes -o /etc/apt/keyrings/google-chrome.gpg
+  chmod 0644 /etc/apt/keyrings/google-chrome.gpg
+  echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" > /etc/apt/sources.list.d/google-chrome.list
+  apt-get update
+  apt-get install -y google-chrome-stable
+  BROWSER_BIN="$(command -v google-chrome-stable || true)"
+fi
+[[ -n "$BROWSER_BIN" && -x "$BROWSER_BIN" ]] || die "Chromium/Chrome executable was not found after package installation."
+for cmd in curl nginx htpasswd Xvfb xauth ss sha256sum tar python3; do
+  command -v "$cmd" >/dev/null 2>&1 || die "Required command not found: $cmd"
+done
+
+if ss -ltnH | awk -v p=":$PORT" '$4 ~ (p "$") {found=1} END{exit !found}'; then
+  die "TCP port $PORT is already in use. Choose another high port."
+fi
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+URL="https://github.com/Rorqualx/flaresolverr-go/releases/download/$VERSION/$ASSET"
+log "Downloading upstream $VERSION ($ASSET)"
+curl -fL --retry 3 --connect-timeout 20 "$URL" -o "$TMP/$ASSET"
+echo "$SHA  $TMP/$ASSET" | sha256sum -c -
+mkdir "$TMP/unpack"
+tar -xzf "$TMP/$ASSET" -C "$TMP/unpack"
+FOUND="$(find "$TMP/unpack" -type f -name flaresolverr -print -quit)"
+[[ -n "$FOUND" ]] || die "Release archive did not contain the flaresolverr executable."
+install -m 0755 "$FOUND" "$BIN.new"
+mv -f "$BIN.new" "$BIN"
+
+getent group "$APP_GROUP" >/dev/null || groupadd --system "$APP_GROUP"
+id "$APP_USER" >/dev/null 2>&1 || useradd --system --gid "$APP_GROUP" --home-dir "$STATE" --create-home --shell /usr/sbin/nologin "$APP_USER"
+install -d -o "$APP_USER" -g "$APP_GROUP" -m 0750 "$STATE" "$STATE/.cache"
+install -d -m 0750 "$ETC" /usr/local/libexec /usr/local/lib/flaresolverr-go
+
+cat > "$CONFIG" <<EOF
+FS_USER=$USERNAME
+FS_PORT=$PORT
+FS_VERSION=$VERSION
+EOF
+chmod 0600 "$CONFIG"
+
+cat > "$ENVFILE" <<EOF
+HOST=127.0.0.1
+PORT=8191
+HEADLESS=true
+BROWSER_PATH=$BROWSER_BIN
+BROWSER_SANDBOX=false
+BROWSER_POOL_SIZE=1
+BROWSER_POOL_TIMEOUT=45s
+MAX_MEMORY_MB=600
+SESSION_TTL=25m
+SESSION_CLEANUP_INTERVAL=1m
+MAX_SESSIONS=1
+CLEARANCE_CACHE_ENABLED=true
+CLEARANCE_TTL=25m
+DEFAULT_TIMEOUT=60s
+MAX_TIMEOUT=300s
+PROXY_STRATEGY=sticky-domain
+LOG_LEVEL=info
+LOG_HTML=false
+DASHBOARD_ENABLED=false
+RATE_LIMIT_ENABLED=true
+RATE_LIMIT_RPM=60
+EOF
+chmod 0640 "$ENVFILE"
+chown root:"$APP_GROUP" "$ENVFILE"
+
+printf '%s\n' "$PASSWORD" | htpasswd -B -i -c "$HTPASSWD" "$USERNAME" >/dev/null
+secure_auth_files
+
+cat > "$WRAPPER" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+DISPLAY_NUM=99
+export DISPLAY=":$DISPLAY_NUM"
+X_SOCKET="/tmp/.X11-unix/X99"
+X_LOCK="/tmp/.X99-lock"
+APP_BIN="/usr/local/bin/flaresolverr-go"
+mkdir -p /tmp/.X11-unix
+rm -f "$X_LOCK" "$X_SOCKET"
+
+/usr/bin/Xvfb ":$DISPLAY_NUM" -screen 0 1920x1080x24 -ac -nolisten tcp &
+XVFB_PID=$!
+APP_PID=""
+
+cleanup(){
+  set +e
+  if [[ -n "$APP_PID" ]]; then kill -TERM "$APP_PID" 2>/dev/null; fi
+  kill -TERM "$XVFB_PID" 2>/dev/null
+  [[ -n "$APP_PID" ]] && wait "$APP_PID" 2>/dev/null
+  wait "$XVFB_PID" 2>/dev/null
+}
+trap cleanup EXIT
+trap 'exit 143' TERM INT
+
+ready=0
+for _ in $(seq 1 150); do
+  if [[ -S "$X_SOCKET" ]]; then ready=1; break; fi
+  kill -0 "$XVFB_PID" 2>/dev/null || { echo "Xvfb exited before becoming ready" >&2; exit 1; }
+  sleep 0.1
+done
+[[ "$ready" == 1 ]] || { echo "Xvfb startup timed out" >&2; exit 1; }
+
+"$APP_BIN" &
+APP_PID=$!
+while kill -0 "$APP_PID" 2>/dev/null; do
+  if ! kill -0 "$XVFB_PID" 2>/dev/null; then
+    echo "Xvfb exited unexpectedly; stopping FlareSolverr-Go" >&2
+    kill -TERM "$APP_PID" 2>/dev/null || true
+    set +e; wait "$APP_PID"; rc=$?; set -e
+    exit 1
+  fi
+  sleep 1
+done
+set +e
+wait "$APP_PID"
+rc=$?
+set -e
+exit "$rc"
+EOF
+chmod 0755 "$WRAPPER"
+
+cat > "$UNIT" <<EOF
+[Unit]
+Description=FlareSolverr-Go API service
+After=network-online.target nginx.service
+Wants=network-online.target
+[Service]
+Type=simple
+User=$APP_USER
+Group=$APP_GROUP
+WorkingDirectory=$STATE
+Environment=HOME=$STATE
+Environment=XDG_CACHE_HOME=$STATE/.cache
+EnvironmentFile=$ENVFILE
+ExecStart=$WRAPPER
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=240
+TimeoutStopSec=45
+KillMode=mixed
+LimitNOFILE=65535
+TasksMax=256
+CPUQuota=100%
+MemoryHigh=700M
+MemoryMax=850M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=$STATE /tmp
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > "$NGINX_CONF" <<EOF
+server {
+    listen 0.0.0.0:$PORT;
+    server_name _;
+    access_log /var/log/nginx/flaresolverr-go-access.log;
+    error_log /var/log/nginx/flaresolverr-go-error.log warn;
+
+    client_max_body_size 16m;
+    location / {
+        auth_basic "FlareSolverr-Go API";
+        auth_basic_user_file $HTPASSWD;
+
+        proxy_pass http://127.0.0.1:8191;
+        proxy_http_version 1.1;
+        proxy_set_header Host \\$host;
+        proxy_set_header X-Real-IP \\$remote_addr;
+        proxy_set_header X-Forwarded-For \\$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \\$scheme;
+        proxy_connect_timeout 10s;
+        proxy_send_timeout 650s;
+        proxy_read_timeout 650s;
+        proxy_buffering off;
+    }
+}
+EOF
+
+nginx -t
+systemctl daemon-reload
+systemctl enable --now "$APP"
+systemctl enable --now nginx
+systemctl restart "$APP"
+systemctl reload nginx
+
+install -d -m 0755 "$(dirname "$INSTALLER")"
+install -m 0755 "$0" "$INSTALLER"
+curl -fsSL "https://raw.githubusercontent.com/dovetaill/crawl_tools/$BRANCH/manage_flaresolverr_go.sh" -o "$MANAGER"
+chmod 0755 "$MANAGER"
+ln -sfn "$MANAGER" /usr/local/bin/flaresolverr-go.sh
+ln -sfn "$MANAGER" /usr/local/sbin/flaresolverr-go-manage
+
+log "Waiting for internal API and browser pool to become ready..."
+READY=0
+for _ in $(seq 1 180); do
+  if curl -fsS --max-time 4 http://127.0.0.1:8191/health >/dev/null 2>&1; then READY=1; break; fi
+  if ! systemctl is-active --quiet "$APP"; then
+    journalctl -u "$APP" -n 80 --no-pager >&2 || true
+    die "Service exited during startup."
+  fi
+  sleep 1
+done
+[[ "$READY" == 1 ]] || {
+  journalctl -u "$APP" -n 100 --no-pager >&2 || true
+  die "Internal API did not become healthy within 180 seconds."
+}
+
+make_netrc "$TMP/netrc" "$USERNAME" "$PASSWORD"
+CODE=""
+for _ in $(seq 1 20); do
+  CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "http://127.0.0.1:$PORT/health" || true)"
+  [[ "$CODE" == "401" ]] && break
+  sleep 1
+done
+[[ "$CODE" == "401" ]] || die "Unauthenticated health check expected 401, got \${CODE:-no response}."
+CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --netrc-file "$TMP/netrc" "http://127.0.0.1:$PORT/health" || true)"
+[[ "$CODE" == "200" ]] || die "Authenticated health check expected 200, got \${CODE:-no response}."
+
+print_node_info
+log "Installed FlareSolverr-Go $VERSION successfully."
+log "Management command: sudo flaresolverr-go.sh help"
+log "Before external use, allow TCP $PORT in both the VPS provider firewall and host firewall."
