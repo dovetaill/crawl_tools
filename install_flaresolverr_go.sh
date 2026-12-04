@@ -140,8 +140,12 @@ case "$ARCH" in
     ;;
 esac
 
-if [[ "$ID" != "debian" && "$ID" != "ubuntu" ]]; then
-  die "This installer currently supports Debian and Ubuntu with apt."
+if [[ "$ID" == "debian" ]]; then
+  [[ "$VERSION_ID" == "12" || "$VERSION_ID" == "13" ]] || die "Supported Debian releases are 12 and 13."
+elif [[ "$ID" == "ubuntu" ]]; then
+  [[ "$VERSION_ID" == "22.04" || "$VERSION_ID" == "24.04" ]] || die "Supported Ubuntu releases are 22.04 and 24.04."
+else
+  die "This installer currently supports Debian 12/13 and Ubuntu 22.04/24.04."
 fi
 
 read -r -s -p "API password for user '$USERNAME': " PASSWORD; echo
@@ -352,9 +356,8 @@ EOF
 
 nginx -t
 systemctl daemon-reload
-systemctl enable --now "$APP"
 systemctl enable --now nginx
-systemctl restart "$APP"
+systemctl enable --now "$APP"
 systemctl reload nginx
 
 install -d -m 0755 "$(dirname "$INSTALLER")"
