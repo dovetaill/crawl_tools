@@ -234,10 +234,10 @@ EOF
     root; load
     read_password "API password: " no-confirm
     netrc="$(mktemp)"
+    trap 'rm -f "$netrc"' EXIT
     make_netrc "$netrc" "$FS_USER" "$REPLY"
     health_checks "$netrc"
     api_test "https://example.com" 30000 "$netrc"
-    rm -f "$netrc"
     ;;
   test-target|test-cloudflare)
     root; load
@@ -245,10 +245,10 @@ EOF
     timeout_ms="${2:-120000}"
     read_password "API password: " no-confirm
     netrc="$(mktemp)"
+    trap 'rm -f "$netrc"' EXIT
     make_netrc "$netrc" "$FS_USER" "$REPLY"
     health_checks "$netrc"
     api_test "$target" "$timeout_ms" "$netrc"
-    rm -f "$netrc"
     ;;
   set-credentials)
     root; load
