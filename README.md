@@ -424,3 +424,123 @@ docker network rm aio-proxy-net 2>/dev/null || true
 - 新增 `install.sh` 无参数菜单模式，可直接查看/修改配置与管理服务。
 - Docker 安装策略支持交互确认与参数覆盖（`--yes` / `--update-docker`）。
 - 菜单与交互确认统一为数字输入，兼容低能力终端与移动端 SSH。
+
+
+---
+
+## 13. 独立部署 FlareSolverr-Go（低配 VPS）
+
+此部署模块使用上游 [Rorqualx/FlareSolverr-Go](https://github.com/Rorqualx/flaresolverr-go)，与仓库现有 `install.sh` / `install_docker.sh` 的 AIO Docker 部署相互独立，不修改现有安装流程。
+
+### 13.1 设计与适用范围
+
+- 上游版本固定为 `v0.11.1`，安装时下载官方 Linux AMD64 / ARM64 release 二进制并校验 SHA256。
+- 支持 Debian 12/13（AMD64、ARM64）和 Ubuntu 22.04/24.04（AMD64）。
+- 原生 systemd 服务，不运行 Docker。
+- Chromium + Xvfb；即使 `HEADLESS=true` 也保留 Xvfb，供上游的第二阶段挑战处理流程使用。
+- Nginx BasicAuth 作为公网认证层；应用 API 只监听 `127.0.0.1:8191`。
+- 公网默认 TCP `52783`，可修改为 `49152-65535` 范围内的高位端口。
+- 保持原版 FlareSolverr `/v1` API 格式，爬虫客户端无需更改调用协议。
+
+### 13.2 1C1G 默认配置
+
+安装器使用以下资源与缓存配置，避免直接采用上游较大的默认浏览器池：
+
+| 配置 | 默认值 |
+|---|---:|
+| `BROWSER_POOL_SIZE` | `1` |
+| `MAX_SESSIONS` | `1` |
+| `MAX_MEMORY_MB` | `600` |
+| systemd `MemoryHigh` | `700M` |
+| systemd `MemoryMax` | `850M` |
+| `CLEARANCE_CACHE_ENABLED` | `true` |
+| `CLEARANCE_TTL` | `25m` |
+| `PROXY_STRATEGY` | `sticky-domain` |
+| `MAX_TIMEOUT` | `300s` |
+
+单浏览器池优先保证常驻浏览器复用，减少重复启动成本；Clearance 缓存用于在有效期内复用域名对应的 `cf_clearance` 和 User-Agent。首次挑战是否能在 5–10 秒内完成取决于目标站、出口 IP、网络和挑战类型，不作固定耗时保证。1C1G 节点建议先按单任务方式压测。
+
+### 13.3 一键安装
+
+当前功能分支尚未合并时，使用以下地址：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dovetaill/crawl_tools/feature/flaresolverr-go/install_flaresolverr_go.sh -o /tmp/install_flaresolverr_go.sh
+sudo bash /tmp/install_flaresolverr_go.sh niuniu 52783
+```
+
+安装时会隐藏输入 API 密码并要求确认。每台 VPS 输入相同的用户名、密码和端口，即可统一爬虫端配置。密码不放在命令行参数中。
+
+安装完成后会执行：
+1. 下载并校验 FlareSolverr-Go release 二进制。
+2. 安装 Chromium/Chrome、Xvfb、Nginx 和认证工具。
+3. 创建独立系统用户、systemd 服务和资源限制。
+4. 配置 Nginx BasicAuth 与反向代理。
+5. 等待浏览器池和内部 API 就绪。
+6. 验证未认证请求为 HTTP 401、正确认证为 HTTP 200。
+7. 自动检测公网 IPv4，输出带协议、账号、密码、IP、端口和 `/v1` 路径的 API URL。
+
+节点信息同时保存至 `/root/flaresolverr-go-node.txt`，权限为 600。
+
+### 13.4 API 地址与外网访问
+
+地址格式：
+
+```text
+http://用户名:URL编码后的密码@公网IP:52783/v1
+```
+
+如果客户端不支持 URL 中的账号密码，可使用：
+
+- API URL：`http://公网IP:52783/v1`
+- HTTP BasicAuth 用户名：安装时设置的用户名
+- HTTP BasicAuth 密码：安装时设置的密码
+
+Nginx 监听 `0.0.0.0:52783`。要从外网访问，还必须在 VPS 系统防火墙和云厂商安全组放行 TCP 52783。建议只允许爬虫服务器出口 IP：
+
+```bash
+sudo ufw allow from <CRAWLER_PUBLIC_IP> to any port 52783 proto tcp
+```
+
+不要开放内部端口 8191。HTTP BasicAuth 本身不加密传输，生产环境建议通过 HTTPS 或 VPN 访问，并限制来源 IP。
+
+### 13.5 管理与运维
+
+安装后提供 `flaresolverr-go.sh`：
+
+```bash
+sudo flaresolverr-go.sh status
+sudo flaresolverr-go.sh start
+sudo flaresolverr-go.sh stop
+sudo flaresolverr-go.sh restart
+sudo flaresolverr-go.sh logs
+sudo flaresolverr-go.sh show-url
+sudo flaresolverr-go.sh test
+sudo flaresolverr-go.sh test-target
+sudo flaresolverr-go.sh test-target 'https://czbooks.net/n/s6kfa8/s6og98fd?chapterNumber=12' 120000
+sudo flaresolverr-go.sh set-port 53821
+sudo flaresolverr-go.sh set-credentials
+sudo flaresolverr-go.sh update
+sudo flaresolverr-go.sh refresh-scripts
+sudo flaresolverr-go.sh uninstall
+```
+
+- `test`：验证认证和 `https://example.com` 的 API 请求。
+- `test-target`：测试指定目标，默认测试 czbooks 页面；第二个参数是 FlareSolverr `maxTimeout`（毫秒，最大 300000）。
+- 测试输出客户端耗时、求解器耗时、目标 HTTP 状态和 Cookie 名称，不输出 Cookie 值。
+- `set-port`：修改 Nginx 公网监听端口；需要同步调整系统防火墙和云安全组。
+- `set-credentials`：交互式修改用户名/密码，密码不回显。
+- `update`：下载并校验固定版本的上游二进制，保留现有账号、端口和环境配置。
+- `refresh-scripts`：刷新本地安装器和管理脚本。
+- `uninstall`：只删除 FlareSolverr-Go 自身文件、服务和 Nginx 配置；保留 Nginx、Chromium、Xvfb 软件包及其他站点。
+
+### 13.6 日志与排错
+
+```bash
+sudo systemctl status flaresolverr-go --no-pager
+sudo journalctl -u flaresolverr-go -n 150 --no-pager
+sudo tail -n 100 /var/log/nginx/flaresolverr-go-error.log
+sudo ss -lntp | grep -E '8191|52783'
+```
+
+若挑战失败，先使用 `test-target` 在单任务状态下复现；不要仅通过无限增加 HTTP 客户端超时来判断求解成功。检查服务日志、目标 HTTP 状态、出口 IP 和目标站的挑战类型。
