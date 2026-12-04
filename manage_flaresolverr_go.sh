@@ -59,6 +59,7 @@ read_password(){
   local prompt="\${1:-API password: }" confirm_mode="\${2:-confirm}" pass confirm
   read -r -s -p "$prompt" pass; echo
   [[ -n "$pass" ]] || die "Password cannot be empty."
+  (( ${#pass} >= 12 )) || die "Use a password of at least 12 characters."
   if [[ "$confirm_mode" == "confirm" ]]; then
     read -r -s -p "Confirm password: " confirm; echo
     [[ "$pass" == "$confirm" ]] || die "Passwords do not match."
@@ -158,7 +159,32 @@ print("Cookie names:",", ".join(sorted({str(c.get("name","")) for c in cookies i
 if isinstance(sol.get("status"),int) and not (200 <= sol["status"] < 400):
     raise SystemExit("The solver returned a non-success target HTTP status.")
 PY
-  local rc=$?
+  local rc=0
+  if ! python3 - "$response" "$elapsed" <<'PY'
+import json,sys
+path,elapsed=sys.argv[1],sys.argv[2]
+try:
+    data=json.load(open(path,encoding="utf-8"))
+except Exception as exc:
+    raise SystemExit(f"Response was not valid JSON: {exc}")
+if data.get("status") != "ok":
+    raise SystemExit("Solver returned status=error: "+str(data.get("message","unknown error")))
+sol=data.get("solution") or {}
+start=data.get("startTimestamp")
+end=data.get("endTimestamp")
+duration=(end-start) if isinstance(start,(int,float)) and isinstance(end,(int,float)) else None
+print("API status: OK")
+print("Target HTTP status:",sol.get("status","unknown"))
+print("Client elapsed: %.3f s" % float(elapsed))
+if duration is not None:
+    print("Solver elapsed: %.0f ms" % duration)
+cookies=sol.get("cookies") or []
+print("Cookie count:",len(cookies))
+print("Cookie names:",", ".join(sorted({str(c.get("name","")) for c in cookies if isinstance(c,dict)})) or "(none)")
+if isinstance(sol.get("status"),int) and not (200 <= sol["status"] < 400):
+    raise SystemExit("The solver returned a non-success target HTTP status.")
+PY
+  then rc=1; fi
   rm -f "$response"
   return "$rc"
 }
