@@ -555,7 +555,7 @@ sudo obscura-solverr.sh uninstall
 
 - `show-url`：安全提示输入密码，然后重新生成并显示带公网 IP、端口和认证信息的 API URL。
 - `test`：检查未认证是否为 401、认证健康检查是否为 200，再执行 `request.get https://example.com`。
-- `test-cloudflare`：对 `https://nowsecure.nl` 执行挑战测试；该站点结果受目标站防护和出口 IP 信誉影响。
+- `test-cloudflare`：对 `https://nowsecure.nl` 执行挑战测试，默认 `maxTimeout=180000ms`；可用第二个参数覆盖，例如 `test-cloudflare https://nowsecure.nl 240000`。该站点结果受目标站防护和出口 IP 信誉影响。
 - `set-credentials`：交互输入新密码，不回显；可选在命令后指定新用户名。
 - `set-port`：修改公网监听端口，范围为 49152-65535，并检查端口冲突。
 - `update`：重新运行本机保存的安装器，重装当前固定且经过 SHA256 校验的 v1.2.0；按提示输入现有密码。
@@ -603,7 +603,17 @@ curl -sS --max-time 90 -u niuniu \\
   http://127.0.0.1:52783/v1
 ```
 
-也可以直接执行管理命令 `sudo obscura-solverr.sh test`。
+Cloudflare 挑战通常需要约 50 秒，不要使用 30000ms。建议爬虫 API 请求体设置 `"maxTimeout":180000`，HTTP 客户端自身超时至少设为 240 秒；ObscuraSolverr 的 API 上限为 300000ms，Nginx 反代超时为 310 秒。
+
+```bash
+sudo obscura-solverr.sh test-cloudflare
+# 可自定义预算（毫秒）
+sudo obscura-solverr.sh test-cloudflare https://nowsecure.nl 240000
+```
+
+v1.2.0 的 HTTP API 服务端按顺序处理请求。1C1G 节点建议每台同时只投递 1 个求解任务；需要并发时把任务分散到多台 VPS，避免请求排队后被爬虫客户端提前判超时。
+
+普通网页连通性测试仍可执行 `sudo obscura-solverr.sh test`。
 
 ### 13.8 安全说明
 
