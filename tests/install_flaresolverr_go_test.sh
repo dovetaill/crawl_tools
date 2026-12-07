@@ -27,4 +27,14 @@ grep -q 'set-credentials' <<<"$MANAGE_HELP"
 grep -q 'refresh-scripts' <<<"$MANAGE_HELP"
 ! grep -qi 'obscura' "$ROOT/install_flaresolverr_go.sh"
 ! grep -qi 'obscura' "$ROOT/manage_flaresolverr_go.sh"
+# Regression: the distribution VERSION must not overwrite the upstream release.
+grep -q '^FS_RELEASE="v0.11.1"
+ "$ROOT/install_flaresolverr_go.sh"
+grep -Fq '/releases/download/$FS_RELEASE/$ASSET' "$ROOT/install_flaresolverr_go.sh"
+grep -Fxq 'FS_VERSION=$FS_RELEASE' "$ROOT/install_flaresolverr_go.sh"
+(
+  eval "$(grep '^FS_RELEASE=' "$ROOT/install_flaresolverr_go.sh")"
+  VERSION="13 (trixie)"
+  [[ "$FS_RELEASE" == "v0.11.1" ]]
+)
 echo "FlareSolverr-Go installer and manager checks passed."
