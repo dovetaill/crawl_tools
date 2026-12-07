@@ -2,7 +2,7 @@
 # Native FlareSolverr-Go installer for Debian 12/13 and Ubuntu 22.04/24.04.
 set -Eeuo pipefail
 
-VERSION="v0.11.1"
+FS_RELEASE="v0.11.1"
 DEFAULT_USER="niuniu"
 DEFAULT_PORT="52783"
 BRANCH="feature/flaresolverr-go"
@@ -182,8 +182,8 @@ fi
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-URL="https://github.com/Rorqualx/flaresolverr-go/releases/download/$VERSION/$ASSET"
-log "Downloading upstream $VERSION ($ASSET)"
+URL="https://github.com/Rorqualx/flaresolverr-go/releases/download/$FS_RELEASE/$ASSET"
+log "Downloading upstream $FS_RELEASE ($ASSET)"
 curl -fL --retry 3 --connect-timeout 20 "$URL" -o "$TMP/$ASSET"
 echo "$SHA  $TMP/$ASSET" | sha256sum -c -
 mkdir "$TMP/unpack"
@@ -202,7 +202,7 @@ install -d -m 0755 /usr/local/libexec /usr/local/lib/flaresolverr-go
 cat > "$CONFIG" <<EOF
 FS_USER=$USERNAME
 FS_PORT=$PORT
-FS_VERSION=$VERSION
+FS_VERSION=$FS_RELEASE
 EOF
 chmod 0600 "$CONFIG"
 
@@ -396,6 +396,6 @@ CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --netrc-file "$TMP
 [[ "$CODE" == "200" ]] || die "Authenticated health check expected 200, got ${CODE:-no response}."
 
 print_node_info
-log "Installed FlareSolverr-Go $VERSION successfully."
+log "Installed FlareSolverr-Go $FS_RELEASE successfully."
 log "Management command: sudo flaresolverr-go.sh help"
 log "Before external use, allow TCP $PORT in both the VPS provider firewall and host firewall."
