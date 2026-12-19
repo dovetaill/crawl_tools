@@ -49,9 +49,13 @@ trap 'rm -rf "$T"' EXIT
 heredoc(){
   awk -v start="cat > \"\$$2\" <<'EOF'" '{l=$0; sub(/^[ \t]+/, "", l)} l==start{f=1; next} f&&$0=="EOF"{exit} f' "$1"
 }
-for var in WATCHDOG WATCHDOG_SERVICE WATCHDOG_TIMER; do
+for var in WATCHDOG WATCHDOG_SERVICE WATCHDOG_TIMER CTL CTL_SERVICE; do
   body="$(heredoc "$ROOT/install_flaresolverr_go.sh" "$var")"
   [[ -n "$body" && "$body" == "$(heredoc "$ROOT/manage_flaresolverr_go.sh" "$var")" ]]
+done
+for f in install_flaresolverr_go.sh manage_flaresolverr_go.sh; do
+  grep -Fq 'location /_node/' "$ROOT/$f"
+  grep -Fq 'proxy_pass http://127.0.0.1:8192/;' "$ROOT/$f"
 done
 heredoc "$ROOT/install_flaresolverr_go.sh" WATCHDOG > "$T/watchdog"
 chmod 0755 "$T/watchdog"
@@ -126,4 +130,91 @@ STUB_PKILL_RC=1 run_watchdog 0 2240 ""
 grep -Fqx 'pkill -QUIT -u flaresolverr-go -f ^/usr/local/bin/flaresolverr-go$' "$T/calls"
 grep -Fqx 'systemctl restart flaresolverr-go' "$T/calls"
 grep -Fq 'stuck (down) for 240s' "$T/stderr"
+
+# Control daemon: run the extracted CTL against mock /proc files, node.conf, /health server and stubs.
+heredoc "$ROOT/install_flaresolverr_go.sh" CTL > "$T/ctl"
+chmod 0755 "$T/ctl"
+grep -Fq '("127.0.0.1", int(os.environ.get("FS_CTL_PORT", "8192")))' "$T/ctl"
+mkdir "$T/ctlbin"
+cat > "$T/ctlbin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$STUB_LOG"
+case "$1" in
+  is-active) echo active ;;
+  show) echo 1 ;;
+  restart) sleep 0.4 ;;
+esac
+EOF
+cat > "$T/manager" <<'EOF'
+#!/usr/bin/env bash
+echo "manager $*" >> "$STUB_LOG"
+EOF
+chmod 0755 "$T/ctlbin/systemctl" "$T/manager"
+cat > "$T/health.py" <<'EOF'
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+BODY = json.dumps({"status": "ok", "version": "0.11.1", "pool": {"size": 1, "available": 1, "acquired": 3, "released": 3, "recycled": 0, "errors": 0}}).encode()
+class Health(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(BODY)))
+        self.end_headers()
+        self.wfile.write(BODY)
+    def log_message(self, *args):
+        pass
+HTTPServer(("127.0.0.1", int(sys.argv[1])), Health).serve_forever()
+EOF
+printf 'MemTotal:        2097152 kB\nMemFree:          262144 kB\nMemAvailable:    1048576 kB\nSwapTotal:       1048576 kB\nSwapFree:         524288 kB\n' > "$T/meminfo"
+echo '0.42 0.30 0.20 1/123 4567' > "$T/loadavg"
+printf 'FS_USER=niuniu\nFS_PORT=52783\nFS_VERSION=v0.10.0\n' > "$T/node.conf"
+: > "$T/ctl-calls"
+read -r CTL_PORT HEALTH_PORT < <(python3 -c '
+import socket
+a, b = socket.socket(), socket.socket()
+a.bind(("127.0.0.1", 0)); b.bind(("127.0.0.1", 0))
+print(a.getsockname()[1], b.getsockname()[1])')
+python3 "$T/health.py" "$HEALTH_PORT" &
+HEALTH_PID=$!
+FS_CTL_PORT="$CTL_PORT" FS_PROC_MEMINFO="$T/meminfo" FS_PROC_LOADAVG="$T/loadavg" FS_NODE_CONF="$T/node.conf" \
+  FS_INTERNAL_HEALTH_URL="http://127.0.0.1:$HEALTH_PORT/health" FS_WATCHDOG_STATE="$T/ctl-state" \
+  FS_MANAGER_BIN="$T/manager" FS_HEALTH_WAIT_SECS=5 STUB_LOG="$T/ctl-calls" PATH="$T/ctlbin:$PATH" \
+  "$T/ctl" 2>"$T/ctl-stderr" &
+CTL_PID=$!
+trap 'set +e; kill "$CTL_PID" "$HEALTH_PID" 2>/dev/null; wait "$CTL_PID" "$HEALTH_PID" 2>/dev/null; rm -rf "$T"' EXIT
+wait_http(){ for _ in $(seq 1 50); do curl -s -o /dev/null "$1" && return 0; sleep 0.1; done; return 1; }
+wait_http "http://127.0.0.1:$HEALTH_PORT/health"
+wait_http "http://127.0.0.1:$CTL_PORT/status"
+ctl_req(){ curl -sS -X "$1" -o "$T/body" -w '%{http_code}' "http://127.0.0.1:$CTL_PORT$2"; }
+
+[[ "$(ctl_req GET /status)" == 200 ]]
+python3 - "$T/body" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+uptime = d.pop("uptime_secs")
+assert isinstance(uptime, int) and uptime > 0, uptime
+assert d == {"ok": True, "version": "v0.11.1", "service_state": "active", "watchdog_state": "active",
+             "load_1m": 0.42, "mem_total_mb": 2048, "mem_avail_mb": 1024, "swap_total_mb": 1024, "swap_used_mb": 512,
+             "pool": {"size": 1, "available": 1, "acquired": 3, "released": 3, "recycled": 0, "errors": 0}}, d
+PY
+echo 'busy:1/0 1' > "$T/ctl-state"
+[[ "$(ctl_req POST /restart)" == 200 ]]
+[[ ! -e "$T/ctl-state" ]]
+grep -Fqx 'systemctl restart flaresolverr-go' "$T/ctl-calls"
+grep -Fq '"service_state": "active"' "$T/body"
+[[ "$(ctl_req POST /update)" == 200 ]]
+grep -Fqx 'manager update' "$T/ctl-calls"
+[[ "$(ctl_req GET /restart)" == 405 ]]
+grep -Fq '"method not allowed"' "$T/body"
+[[ "$(ctl_req GET /unknown)" == 404 ]]
+grep -Fq '"not found"' "$T/body"
+# Lock contention: a POST /restart overlapping one in flight (stub restart sleeps 0.4s) gets 409.
+: > "$T/ctl-calls"
+curl -sS -X POST -o "$T/body1" -w '%{http_code}' "http://127.0.0.1:$CTL_PORT/restart" > "$T/code1" &
+FIRST_PID=$!
+for _ in $(seq 1 100); do grep -q '^systemctl restart' "$T/ctl-calls" && break; sleep 0.02; done
+[[ "$(ctl_req POST /restart)" == 409 ]]
+grep -Fq '"node action already in progress"' "$T/body"
+wait "$FIRST_PID"
+[[ "$(<"$T/code1")" == 200 ]]
 echo "FlareSolverr-Go installer and manager checks passed."

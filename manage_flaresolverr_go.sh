@@ -18,6 +18,8 @@ WATCHDOG="/usr/local/libexec/flaresolverr-go-watchdog"
 WATCHDOG_SERVICE="/etc/systemd/system/flaresolverr-go-watchdog.service"
 WATCHDOG_TIMER="/etc/systemd/system/flaresolverr-go-watchdog.timer"
 WATCHDOG_STATE="/run/flaresolverr-go-watchdog.state"
+CTL="/usr/local/libexec/flaresolverr-go-ctl"
+CTL_SERVICE="/etc/systemd/system/flaresolverr-go-ctl.service"
 NGINX_CONF="/etc/nginx/conf.d/flaresolverr-go.conf"
 INSTALLER="/usr/local/lib/flaresolverr-go/install_flaresolverr_go.sh"
 MANAGER="/usr/local/sbin/flaresolverr-go.sh"
@@ -208,7 +210,7 @@ Commands:
   set-credentials [NEW_USER]     Change API username/password
   set-port PORT                  Change public port (49152-65535)
   update                         Update pinned FlareSolverr-Go binary
-  apply-tuning                   Apply latest env/cgroup tuning and install/enable watchdog
+  apply-tuning                   Apply latest env/cgroup tuning; install/enable watchdog and control daemon
   refresh-scripts                Refresh local installer and manager scripts
   uninstall                      Remove FlareSolverr-Go only
 EOF
@@ -219,6 +221,8 @@ EOF
     systemctl --no-pager status "$APP" || true
     printf 'Watchdog timer: '
     systemctl is-active flaresolverr-go-watchdog.timer || true
+    printf 'Control daemon: '
+    systemctl is-active flaresolverr-go-ctl.service || true
     ss -ltnp | grep ":$FS_PORT" || true
     ;;
   start|stop|restart)
@@ -397,14 +401,226 @@ AccuracySec=5s
 [Install]
 WantedBy=timers.target
 EOF
+    ctl_old="$(cat "$CTL" "$CTL_SERVICE" 2>/dev/null || true)"
+    cat > "$CTL" <<'EOF'
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HEALTH_URL = os.environ.get("FS_INTERNAL_HEALTH_URL", "http://127.0.0.1:8191/health")
+ROUTES = {"/status": "GET", "/restart": "POST", "/update": "POST"}
+ACTION_LOCK = threading.Lock()
+
+
+def systemctl(*args):
+    out = subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=10).stdout.strip()
+    return out or "unknown"
+
+
+def fetch_health():
+    with urllib.request.urlopen(HEALTH_URL, timeout=4) as resp:
+        return resp.status, json.load(resp)
+
+
+def collect_status():
+    kb = dict.fromkeys(("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"), 0)
+    with open(os.environ.get("FS_PROC_MEMINFO", "/proc/meminfo"), encoding="utf-8") as f:
+        for line in f:
+            key, _, rest = line.partition(":")
+            if key in kb:
+                kb[key] = int(rest.split()[0])
+    with open(os.environ.get("FS_PROC_LOADAVG", "/proc/loadavg"), encoding="utf-8") as f:
+        load_1m = round(float(f.read().split()[0]), 2)
+    conf_version = ""
+    conf = os.environ.get("FS_NODE_CONF", "/etc/flaresolverr-go/node.conf")
+    if os.access(conf, os.R_OK):
+        with open(conf, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("FS_VERSION="):
+                    conf_version = line.split("=", 1)[1].strip()
+    service_state = systemctl("is-active", "flaresolverr-go")
+    watchdog_state = systemctl("is-active", "flaresolverr-go-watchdog.timer")
+    uptime_secs = 0
+    if service_state == "active":
+        ts = systemctl("show", "-p", "ActiveEnterTimestampMonotonic", "--value", "flaresolverr-go")
+        if ts.isdigit() and int(ts) > 0:
+            uptime_secs = max(0, (time.monotonic_ns() // 1000 - int(ts)) // 1_000_000)
+    version, pool = conf_version, None
+    try:
+        _, d = fetch_health()
+        if isinstance(d, dict):
+            raw_ver = str(d.get("version") or "")
+            version = ("v" + raw_ver if raw_ver and not raw_ver.startswith("v") else raw_ver) or conf_version
+            p = d.get("pool")
+            if isinstance(p, dict):
+                pool = {k: int(p.get(k, 0)) for k in ("size", "available", "acquired", "released", "recycled", "errors")}
+    except (OSError, ValueError, KeyError, TypeError):
+        pool = None
+        version = conf_version
+    return {
+        "ok": True,
+        "version": version,
+        "service_state": service_state,
+        "watchdog_state": watchdog_state,
+        "uptime_secs": uptime_secs,
+        "load_1m": load_1m,
+        "mem_total_mb": kb["MemTotal"] // 1024,
+        "mem_avail_mb": kb["MemAvailable"] // 1024,
+        "swap_total_mb": kb["SwapTotal"] // 1024,
+        "swap_used_mb": max(0, (kb["SwapTotal"] - kb["SwapFree"]) // 1024),
+        "pool": pool,
+    }
+
+
+def restart_service():
+    try:
+        os.remove(os.environ.get("FS_WATCHDOG_STATE", "/run/flaresolverr-go-watchdog.state"))
+    except FileNotFoundError:
+        pass
+    subprocess.run(["systemctl", "restart", "flaresolverr-go"], check=True, capture_output=True, text=True, timeout=60)
+    deadline = time.monotonic() + float(os.environ.get("FS_HEALTH_WAIT_SECS", "45"))
+    while time.monotonic() < deadline:
+        try:
+            code, d = fetch_health()
+            if code == 200 and isinstance(d, dict) and d.get("status") == "ok":
+                return
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.5)
+    raise RuntimeError("flaresolverr-go did not become healthy after restart")
+
+
+class Handler(BaseHTTPRequestHandler):
+    def send_json(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def route(self):
+        path = self.path.split("?", 1)[0]
+        if path not in ROUTES:
+            return self.send_json(404, {"ok": False, "error": "not found"})
+        if self.command != ROUTES[path]:
+            return self.send_json(405, {"ok": False, "error": "method not allowed"})
+        if path == "/status":
+            try:
+                status = collect_status()
+            except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+                return self.send_json(500, {"ok": False, "error": str(exc)})
+            return self.send_json(200, status)
+        if not ACTION_LOCK.acquire(blocking=False):
+            return self.send_json(409, {"ok": False, "error": "node action already in progress"})
+        try:
+            if path == "/restart":
+                restart_service()
+            else:
+                subprocess.run([os.environ.get("FS_MANAGER_BIN", "/usr/local/sbin/flaresolverr-go.sh"), "update"],
+                               check=True, capture_output=True, text=True, timeout=180)
+            self.send_json(200, collect_status())
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, RuntimeError, OSError) as exc:
+            msg = str(exc)
+            if isinstance(exc, subprocess.CalledProcessError):
+                detail = (exc.stderr or "").strip() or (exc.stdout or "").strip()
+                msg = f"{msg}: {detail}" if detail else msg
+            self.send_json(500, {"ok": False, "error": msg})
+        finally:
+            ACTION_LOCK.release()
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = route
+
+    def log_message(self, fmt, *args):
+        if len(args) > 1 and str(args[1]).isdigit() and 200 <= int(args[1]) < 400:
+            return
+        super().log_message(fmt, *args)
+
+
+ThreadingHTTPServer(("127.0.0.1", int(os.environ.get("FS_CTL_PORT", "8192"))), Handler).serve_forever()
+EOF
+    chmod 0755 "$CTL"
+    cat > "$CTL_SERVICE" <<'EOF'
+[Unit]
+Description=FlareSolverr-Go local control daemon
+After=network.target
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/libexec/flaresolverr-go-ctl
+Restart=always
+RestartSec=3
+[Install]
+WantedBy=multi-user.target
+EOF
+    ctl_changed=0
+    [[ "$ctl_old" == "$(cat "$CTL" "$CTL_SERVICE")" ]] || ctl_changed=1
     systemctl daemon-reload
     systemctl enable --now flaresolverr-go-watchdog.timer
+    systemctl enable flaresolverr-go-ctl.service
+    if (( ctl_changed )) || ! systemctl is-active --quiet flaresolverr-go-ctl.service; then
+      systemctl restart flaresolverr-go-ctl.service
+    fi
+    if ! grep -Fq 'location /_node/' "$NGINX_CONF"; then
+      cp -a "$NGINX_CONF" "$NGINX_CONF.bak"
+      cat > "$NGINX_CONF" <<EOF
+server {
+    listen 0.0.0.0:$FS_PORT;
+    server_name _;
+    access_log /var/log/nginx/flaresolverr-go-access.log;
+    error_log /var/log/nginx/flaresolverr-go-error.log warn;
+
+    client_max_body_size 16m;
+    location /_node/ {
+        auth_basic "FlareSolverr-Go API";
+        auth_basic_user_file $HTPASSWD;
+
+        proxy_pass http://127.0.0.1:8192/;
+        proxy_http_version 1.1;
+        proxy_set_header Host 127.0.0.1;
+        proxy_connect_timeout 5s;
+        proxy_send_timeout 200s;
+        proxy_read_timeout 200s;
+        proxy_buffering off;
+    }
+
+    location / {
+        auth_basic "FlareSolverr-Go API";
+        auth_basic_user_file $HTPASSWD;
+
+        proxy_pass http://127.0.0.1:8191;
+        proxy_http_version 1.1;
+        proxy_set_header Host 127.0.0.1;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_connect_timeout 10s;
+        proxy_send_timeout 650s;
+        proxy_read_timeout 650s;
+        proxy_buffering off;
+    }
+}
+EOF
+      if nginx -t && systemctl reload nginx; then
+        rm -f "$NGINX_CONF.bak"
+      else
+        mv -f "$NGINX_CONF.bak" "$NGINX_CONF"
+        nginx -t && systemctl reload nginx || true
+        die "Nginx rejected $NGINX_CONF after adding /_node/ proxy; previous configuration restored."
+      fi
+    fi
     if (( changed )) || ! systemctl is-active --quiet "$APP" || ! curl -fsS --max-time 5 http://127.0.0.1:8191/health >/dev/null; then
       echo "Restarting $APP..."
       systemctl restart "$APP"
       wait_internal_health || die "Service did not become healthy after tuning. Inspect journalctl."
     fi
-    echo "Tuning applied; watchdog timer enabled."
+    echo "Tuning applied; watchdog timer and control daemon enabled."
     ;;
   refresh-scripts)
     root; load
@@ -422,10 +638,11 @@ EOF
     root
     read -r -p "Remove FlareSolverr-Go, Nginx API config, credentials and node URL? [y/N] " answer
     [[ "$answer" =~ ^[Yy]$ ]] || exit 0
+    systemctl disable --now flaresolverr-go-ctl.service 2>/dev/null || true
     systemctl disable --now flaresolverr-go-watchdog.timer 2>/dev/null || true
     systemctl disable --now "$APP" 2>/dev/null || true
     rm -f "$UNIT" "$NGINX_CONF" "$HTPASSWD" "$CONFIG" "$ENVFILE" "$BIN" "$WRAPPER"
-    rm -f "$WATCHDOG" "$WATCHDOG_SERVICE" "$WATCHDOG_TIMER" "$WATCHDOG_STATE"
+    rm -f "$WATCHDOG" "$WATCHDOG_SERVICE" "$WATCHDOG_TIMER" "$WATCHDOG_STATE" "$CTL" "$CTL_SERVICE"
     rm -f "$INSTALLER" "$MANAGER" "$LEGACY" "$BIN_LINK" "$NODE_FILE"
     rm -rf "$STATE" /usr/local/lib/flaresolverr-go
     rmdir "$ETC" 2>/dev/null || true
