@@ -14,6 +14,10 @@ STATE="/var/lib/flaresolverr-go"
 BIN="/usr/local/bin/flaresolverr-go"
 WRAPPER="/usr/local/libexec/flaresolverr-go-wrapper"
 UNIT="/etc/systemd/system/flaresolverr-go.service"
+WATCHDOG="/usr/local/libexec/flaresolverr-go-watchdog"
+WATCHDOG_SERVICE="/etc/systemd/system/flaresolverr-go-watchdog.service"
+WATCHDOG_TIMER="/etc/systemd/system/flaresolverr-go-watchdog.timer"
+WATCHDOG_STATE="/run/flaresolverr-go-watchdog.state"
 NGINX_CONF="/etc/nginx/conf.d/flaresolverr-go.conf"
 INSTALLER="/usr/local/lib/flaresolverr-go/install_flaresolverr_go.sh"
 MANAGER="/usr/local/sbin/flaresolverr-go.sh"
@@ -204,6 +208,7 @@ Commands:
   set-credentials [NEW_USER]     Change API username/password
   set-port PORT                  Change public port (49152-65535)
   update                         Update pinned FlareSolverr-Go binary
+  apply-tuning                   Apply latest env/cgroup tuning and install/enable watchdog
   refresh-scripts                Refresh local installer and manager scripts
   uninstall                      Remove FlareSolverr-Go only
 EOF
@@ -212,6 +217,8 @@ EOF
     load
     echo "Version: $FS_VERSION | API user: $FS_USER | Public port: $FS_PORT"
     systemctl --no-pager status "$APP" || true
+    printf 'Watchdog timer: '
+    systemctl is-active flaresolverr-go-watchdog.timer || true
     ss -ltnp | grep ":$FS_PORT" || true
     ;;
   start|stop|restart)
@@ -308,6 +315,97 @@ EOF
     sed -i "s/^FS_VERSION=.*/FS_VERSION=$VERSION/" "$CONFIG"
     echo "Updated to $VERSION. Credentials, port and settings were preserved."
     ;;
+  apply-tuning)
+    root; load
+    changed=0
+    for kv in MAX_MEMORY_MB=1200 MAX_TIMEOUT=90s; do
+      grep -Fqx "$kv" "$ENVFILE" && continue
+      if grep -q "^${kv%%=*}=" "$ENVFILE"; then
+        sed -i "s/^${kv%%=*}=.*/$kv/" "$ENVFILE"
+      else
+        printf '%s\n' "$kv" >> "$ENVFILE"
+      fi
+      changed=1
+    done
+    if ! grep -Fqx 'TasksMax=1024' "$UNIT"; then
+      if grep -q '^TasksMax=' "$UNIT"; then
+        sed -i 's/^TasksMax=.*/TasksMax=1024/' "$UNIT"
+      else
+        sed -i '/^\[Service\]$/a TasksMax=1024' "$UNIT"
+      fi
+      changed=1
+    fi
+    if grep -q '^MemoryHigh=' "$UNIT"; then
+      sed -i '/^MemoryHigh=/d' "$UNIT"
+      changed=1
+    fi
+    cat > "$WATCHDOG" <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+STATE_FILE="${FS_WATCHDOG_STATE:-/run/flaresolverr-go-watchdog.state}"
+STUCK_SECS=240
+
+systemctl is-active --quiet flaresolverr-go || { rm -f "$STATE_FILE"; exit 0; }
+
+if health="$(curl -fsS --max-time 5 http://127.0.0.1:8191/health)"; then
+  sig="$(python3 -c '
+import json, sys
+try:
+    pool = json.load(sys.stdin)["pool"]
+    print("ok" if int(pool.get("available", 0)) > 0 else "busy:%s/%s" % (pool.get("acquired"), pool.get("released")))
+except (ValueError, KeyError, TypeError, AttributeError):
+    print("bad")
+' <<<"$health")"
+else
+  sig="down"
+fi
+
+if [[ "$sig" == "ok" ]]; then
+  rm -f "$STATE_FILE"
+  exit 0
+fi
+
+now="$(date +%s)"
+prev_sig="" first_ts=""
+[[ -r "$STATE_FILE" ]] && read -r prev_sig first_ts < "$STATE_FILE"
+if [[ "$prev_sig" != "$sig" || ! "$first_ts" =~ ^[0-9]+$ ]]; then
+  printf '%s %s\n' "$sig" "$now" > "$STATE_FILE"
+  exit 0
+fi
+(( now - first_ts < STUCK_SECS )) && exit 0
+
+echo "[flaresolverr-go-watchdog] stuck ($sig) for $((now - first_ts))s; sending SIGQUIT for goroutine dump and restart" >&2
+rm -f "$STATE_FILE"
+pkill -QUIT -u flaresolverr-go -f '^/usr/local/bin/flaresolverr-go$' || systemctl restart flaresolverr-go
+EOF
+    chmod 0755 "$WATCHDOG"
+    cat > "$WATCHDOG_SERVICE" <<'EOF'
+[Unit]
+Description=FlareSolverr-Go browser pool watchdog
+After=flaresolverr-go.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/flaresolverr-go-watchdog
+EOF
+    cat > "$WATCHDOG_TIMER" <<'EOF'
+[Unit]
+Description=Run FlareSolverr-Go browser pool watchdog
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60s
+AccuracySec=5s
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now flaresolverr-go-watchdog.timer
+    if (( changed )) || ! systemctl is-active --quiet "$APP" || ! curl -fsS --max-time 5 http://127.0.0.1:8191/health >/dev/null; then
+      echo "Restarting $APP..."
+      systemctl restart "$APP"
+      wait_internal_health || die "Service did not become healthy after tuning. Inspect journalctl."
+    fi
+    echo "Tuning applied; watchdog timer enabled."
+    ;;
   refresh-scripts)
     root; load
     tmp="$(mktemp -d)"
@@ -324,8 +422,10 @@ EOF
     root
     read -r -p "Remove FlareSolverr-Go, Nginx API config, credentials and node URL? [y/N] " answer
     [[ "$answer" =~ ^[Yy]$ ]] || exit 0
+    systemctl disable --now flaresolverr-go-watchdog.timer 2>/dev/null || true
     systemctl disable --now "$APP" 2>/dev/null || true
     rm -f "$UNIT" "$NGINX_CONF" "$HTPASSWD" "$CONFIG" "$ENVFILE" "$BIN" "$WRAPPER"
+    rm -f "$WATCHDOG" "$WATCHDOG_SERVICE" "$WATCHDOG_TIMER" "$WATCHDOG_STATE"
     rm -f "$INSTALLER" "$MANAGER" "$LEGACY" "$BIN_LINK" "$NODE_FILE"
     rm -rf "$STATE" /usr/local/lib/flaresolverr-go
     rmdir "$ETC" 2>/dev/null || true

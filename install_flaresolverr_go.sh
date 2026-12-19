@@ -17,6 +17,9 @@ STATE="/var/lib/flaresolverr-go"
 BIN="/usr/local/bin/flaresolverr-go"
 WRAPPER="/usr/local/libexec/flaresolverr-go-wrapper"
 UNIT="/etc/systemd/system/flaresolverr-go.service"
+WATCHDOG="/usr/local/libexec/flaresolverr-go-watchdog"
+WATCHDOG_SERVICE="/etc/systemd/system/flaresolverr-go-watchdog.service"
+WATCHDOG_TIMER="/etc/systemd/system/flaresolverr-go-watchdog.timer"
 NGINX_CONF="/etc/nginx/conf.d/flaresolverr-go.conf"
 INSTALLER="/usr/local/lib/flaresolverr-go/install_flaresolverr_go.sh"
 MANAGER="/usr/local/sbin/flaresolverr-go.sh"
@@ -214,14 +217,14 @@ BROWSER_PATH=$BROWSER_BIN
 BROWSER_SANDBOX=false
 BROWSER_POOL_SIZE=1
 BROWSER_POOL_TIMEOUT=45s
-MAX_MEMORY_MB=600
+MAX_MEMORY_MB=1200
 SESSION_TTL=25m
 SESSION_CLEANUP_INTERVAL=1m
 MAX_SESSIONS=1
 CLEARANCE_CACHE_ENABLED=true
 CLEARANCE_TTL=25m
 DEFAULT_TIMEOUT=60s
-MAX_TIMEOUT=300s
+MAX_TIMEOUT=90s
 PROXY_STRATEGY=sticky-domain
 LOG_LEVEL=info
 LOG_HTML=false
@@ -310,9 +313,8 @@ TimeoutStartSec=240
 TimeoutStopSec=45
 KillMode=mixed
 LimitNOFILE=65535
-TasksMax=256
+TasksMax=1024
 CPUQuota=100%
-MemoryHigh=700M
 MemoryMax=850M
 NoNewPrivileges=true
 PrivateTmp=true
@@ -327,6 +329,67 @@ RestrictSUIDSGID=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 [Install]
 WantedBy=multi-user.target
+EOF
+
+cat > "$WATCHDOG" <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+STATE_FILE="${FS_WATCHDOG_STATE:-/run/flaresolverr-go-watchdog.state}"
+STUCK_SECS=240
+
+systemctl is-active --quiet flaresolverr-go || { rm -f "$STATE_FILE"; exit 0; }
+
+if health="$(curl -fsS --max-time 5 http://127.0.0.1:8191/health)"; then
+  sig="$(python3 -c '
+import json, sys
+try:
+    pool = json.load(sys.stdin)["pool"]
+    print("ok" if int(pool.get("available", 0)) > 0 else "busy:%s/%s" % (pool.get("acquired"), pool.get("released")))
+except (ValueError, KeyError, TypeError, AttributeError):
+    print("bad")
+' <<<"$health")"
+else
+  sig="down"
+fi
+
+if [[ "$sig" == "ok" ]]; then
+  rm -f "$STATE_FILE"
+  exit 0
+fi
+
+now="$(date +%s)"
+prev_sig="" first_ts=""
+[[ -r "$STATE_FILE" ]] && read -r prev_sig first_ts < "$STATE_FILE"
+if [[ "$prev_sig" != "$sig" || ! "$first_ts" =~ ^[0-9]+$ ]]; then
+  printf '%s %s\n' "$sig" "$now" > "$STATE_FILE"
+  exit 0
+fi
+(( now - first_ts < STUCK_SECS )) && exit 0
+
+echo "[flaresolverr-go-watchdog] stuck ($sig) for $((now - first_ts))s; sending SIGQUIT for goroutine dump and restart" >&2
+rm -f "$STATE_FILE"
+pkill -QUIT -u flaresolverr-go -f '^/usr/local/bin/flaresolverr-go$' || systemctl restart flaresolverr-go
+EOF
+chmod 0755 "$WATCHDOG"
+
+cat > "$WATCHDOG_SERVICE" <<'EOF'
+[Unit]
+Description=FlareSolverr-Go browser pool watchdog
+After=flaresolverr-go.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/flaresolverr-go-watchdog
+EOF
+
+cat > "$WATCHDOG_TIMER" <<'EOF'
+[Unit]
+Description=Run FlareSolverr-Go browser pool watchdog
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60s
+AccuracySec=5s
+[Install]
+WantedBy=timers.target
 EOF
 
 cat > "$NGINX_CONF" <<EOF
@@ -360,6 +423,7 @@ nginx -t
 systemctl daemon-reload
 systemctl enable --now nginx
 systemctl enable --now "$APP"
+systemctl enable --now flaresolverr-go-watchdog.timer
 systemctl reload nginx
 
 install -d -m 0755 "$(dirname "$INSTALLER")"
