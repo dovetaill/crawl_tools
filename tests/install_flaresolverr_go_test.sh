@@ -7,20 +7,22 @@ INSTALL_HELP="$(bash "$ROOT/install_flaresolverr_go.sh" --help)"
 MANAGE_HELP="$(bash "$ROOT/manage_flaresolverr_go.sh" help)"
 grep -q '52783' <<<"$INSTALL_HELP"
 grep -q '49152-65535' <<<"$INSTALL_HELP"
-grep -q 'BROWSER_POOL_SIZE=1' "$ROOT/install_flaresolverr_go.sh"
-grep -q 'MAX_MEMORY_MB=1200' "$ROOT/install_flaresolverr_go.sh"
-grep -q 'MAX_TIMEOUT=90s' "$ROOT/install_flaresolverr_go.sh"
-grep -q 'MAX_SESSIONS=1' "$ROOT/install_flaresolverr_go.sh"
+grep -Fqx 'HEADLESS=true' "$ROOT/install_flaresolverr_go.sh"
+grep -Fqx 'EGRESS_GUARD=true' "$ROOT/install_flaresolverr_go.sh"
+grep -Fqx 'BROWSER_POOL_SIZE=$FS_TUNE_POOL' "$ROOT/install_flaresolverr_go.sh"
+grep -Fqx 'MAX_MEMORY_MB=$FS_TUNE_MAXMEM_MB' "$ROOT/install_flaresolverr_go.sh"
+grep -Fqx 'MAX_TIMEOUT=90s' "$ROOT/install_flaresolverr_go.sh"
+grep -Fqx 'MAX_SESSIONS=$FS_TUNE_POOL' "$ROOT/install_flaresolverr_go.sh"
+grep -Fqx 'RATE_LIMIT_ENABLED=false' "$ROOT/install_flaresolverr_go.sh"
 grep -q 'CLEARANCE_CACHE_ENABLED=true' "$ROOT/install_flaresolverr_go.sh"
 grep -q 'CLEARANCE_TTL=25m' "$ROOT/install_flaresolverr_go.sh"
 grep -q 'PROXY_STRATEGY=sticky-domain' "$ROOT/install_flaresolverr_go.sh"
 grep -q 'TRUSTED_PROXIES=127.0.0.1/32' "$ROOT/install_flaresolverr_go.sh"
-grep -q 'MemoryMax=850M' "$ROOT/install_flaresolverr_go.sh"
-grep -q 'TasksMax=1024' "$ROOT/install_flaresolverr_go.sh"
-! grep -q 'MemoryHigh=' "$ROOT/install_flaresolverr_go.sh" || exit 1
+grep -Fqx 'MemoryMax=${FS_TUNE_MEMMAX_MB}M' "$ROOT/install_flaresolverr_go.sh"
+grep -Fqx 'TasksMax=$FS_TUNE_TASKS_MAX' "$ROOT/install_flaresolverr_go.sh"
+! grep -Eq 'CPUQuota=|MemoryHigh=' "$ROOT/install_flaresolverr_go.sh" || exit 1
 grep -q 'flaresolverr-go-watchdog.timer' "$ROOT/install_flaresolverr_go.sh"
 grep -q 'flaresolverr-go-watchdog.timer' "$ROOT/manage_flaresolverr_go.sh"
-grep -q 'CPUQuota=100%' "$ROOT/install_flaresolverr_go.sh"
 grep -q 'listen 0.0.0.0:' "$ROOT/install_flaresolverr_go.sh"
 grep -q 'auth_basic_user_file' "$ROOT/install_flaresolverr_go.sh"
 grep -q 'sha256sum -c' "$ROOT/install_flaresolverr_go.sh"
@@ -43,9 +45,40 @@ grep -Fxq 'FS_VERSION=$FS_RELEASE' "$ROOT/install_flaresolverr_go.sh"
   [[ "$FS_RELEASE" == "v0.11.1" ]]
 )
 
-# Watchdog: installer and manager must write identical files; exercise the script with PATH stubs.
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
+
+# Check the exact function source before exercising both scripts' sizing rules.
+tuning="$(sed -n '/^compute_tuning(){/,/^}/p' "$ROOT/install_flaresolverr_go.sh")"
+[[ -n "$tuning" && "$tuning" == "$(sed -n '/^compute_tuning(){/,/^}/p' "$ROOT/manage_flaresolverr_go.sh")" ]]
+(
+  eval "$(grep '^die(){' "$ROOT/install_flaresolverr_go.sh")"
+  eval "$tuning"
+  FS_PROC_MEMINFO="$T/meminfo"
+  while read -r kb cpus pool memmax maxmem tasks; do
+    printf 'MemTotal: %s kB\n' "$kb" > "$FS_PROC_MEMINFO"
+    FS_NPROC="$cpus" compute_tuning
+    [[ "$FS_TUNE_POOL" == "$pool" && "$FS_TUNE_MEMMAX_MB" == "$memmax" &&
+       "$FS_TUNE_MAXMEM_MB" == "$maxmem" && "$FS_TUNE_TASKS_MAX" == "$tasks" ]]
+  done <<'EOF'
+951296   1 1 800   700   1024
+987136   2 1 850   750   1024
+2021376  2 1 1550  1200  1024
+3996672  2 2 3500  3150  1536
+11184128 6 6 10500 10150 3584
+16345088 8 8 15550 15200 4608
+32768000 8 8 31600 16384 4608
+EOF
+  if (FS_NPROC=0 compute_tuning) 2>"$T/stderr"; then exit 1; fi
+  grep -Fq 'Invalid CPU count' "$T/stderr"
+  if (FS_PROC_MEMINFO="$T/missing" FS_NPROC=1 compute_tuning) 2>"$T/stderr"; then exit 1; fi
+  grep -Fq 'Cannot read total memory' "$T/stderr"
+  echo 'MemTotal: invalid kB' > "$FS_PROC_MEMINFO"
+  if (FS_NPROC=1 compute_tuning) 2>"$T/stderr"; then exit 1; fi
+  grep -Fq 'Invalid total memory' "$T/stderr"
+)
+
+# Watchdog: installer and manager must write identical files; exercise the script with PATH stubs.
 heredoc(){
   awk -v start="cat > \"\$$2\" <<'EOF'" '{l=$0; sub(/^[ \t]+/, "", l)} l==start{f=1; next} f&&$0=="EOF"{exit} f' "$1"
 }
@@ -68,6 +101,15 @@ echo "systemctl $*" >> "$STUB_LOG"
 EOF
 cat > "$T/bin/curl" <<'EOF'
 #!/usr/bin/env bash
+echo "curl $*" >> "$STUB_LOG"
+case "$2" in
+  */install_flaresolverr_go.sh) cp "$ROOT/install_flaresolverr_go.sh" "$4"; exit ;;
+  */manage_flaresolverr_go.sh)
+    # Serve a new pin with a stubbed binary download.
+    sed -e 's/^VERSION=.*/VERSION="vTest"/' \
+        -e '/^download_binary(){/,/^}/c download_binary(){ echo "download $VERSION" >> "$STUB_LOG"; }' "$T/MANAGER" > "$4"
+    exit ;;
+esac
 [[ -n "$STUB_HEALTH" ]] || exit 7
 printf '%s\n' "$STUB_HEALTH"
 EOF
@@ -130,6 +172,86 @@ STUB_PKILL_RC=1 run_watchdog 0 2240 ""
 grep -Fqx 'pkill -QUIT -u flaresolverr-go -f ^/usr/local/bin/flaresolverr-go$' "$T/calls"
 grep -Fqx 'systemctl restart flaresolverr-go' "$T/calls"
 grep -Fq 'stuck (down) for 240s' "$T/stderr"
+
+# Run the manager against a legacy installation with all paths redirected into $T.
+(
+  export ROOT T TMPDIR="$T" PATH="$T/bin:$PATH" STUB_LOG="$T/calls" STUB_ACTIVE_RC=0 STUB_HEALTH="$OK"
+  export FS_PROC_MEMINFO="$T/meminfo" FS_NPROC=2 FS_REAL_CHROMIUM_BIN="$T/chromium" FS_REAL_CHROME_BIN="$T/chrome"
+  sed -E -e 's@^([A-Z_]+)="(/|\$ETC/).*"$@\1="$T/\1"@' \
+         -e 's@/dev/null@"$T/stderr"@g' "$ROOT/manage_flaresolverr_go.sh" > "$T/MANAGER"
+  printf '#!/usr/bin/env bash\necho 0\n' > "$T/bin/id"
+  for cmd in nginx systemd-run; do
+    cat > "$T/bin/$cmd" <<'EOF'
+#!/usr/bin/env bash
+echo "${0##*/} $*" >> "$STUB_LOG"
+EOF
+  done
+  touch "$T/chromium" "$T/chrome"
+  chmod 0755 "$T/MANAGER" "$T/bin/id" "$T/bin/nginx" "$T/bin/systemd-run" "$T/chromium" "$T/chrome"
+  echo 'MemTotal: 3996672 kB' > "$FS_PROC_MEMINFO"
+  printf 'FS_USER=niuniu\nFS_PORT=52783\nFS_VERSION=v0.10.0\n' > "$T/CONFIG"
+  cat > "$T/ENVFILE" <<'EOF'
+HEADLESS=false
+BROWSER_PATH=/usr/bin/chromium
+BROWSER_POOL_SIZE=1
+MAX_MEMORY_MB=1200
+MAX_SESSIONS=1
+RATE_LIMIT_ENABLED=true
+RATE_LIMIT_RPM=300
+EOF
+  cat > "$T/UNIT" <<'EOF'
+[Unit]
+Description=FlareSolverr-Go API service
+[Service]
+CPUQuota=100%
+MemoryMax=850M
+MemoryHigh=700M
+[Install]
+WantedBy=multi-user.target
+EOF
+  : > "$T/NGINX_CONF"
+  echo 'old control daemon' > "$T/CTL"
+  : > "$T/CTL_SERVICE"
+  : > "$STUB_LOG"
+  "$T/MANAGER" apply-tuning
+  for kv in HEADLESS=true EGRESS_GUARD=true "BROWSER_PATH=$T/chromium" BROWSER_POOL_SIZE=2 \
+            MAX_MEMORY_MB=3150 MAX_SESSIONS=2 MAX_TIMEOUT=90s RATE_LIMIT_ENABLED=false RATE_LIMIT_RPM=300; do
+    grep -Fqx "$kv" "$T/ENVFILE"
+  done
+  service="$(sed -n '/^\[Service\]$/,/^\[/p' "$T/UNIT")"
+  grep -Fqx 'TasksMax=1536' <<<"$service"
+  grep -Fqx 'MemoryMax=3500M' <<<"$service"
+  ! grep -Eq '^(CPUQuota|MemoryHigh)=' "$T/UNIT" || exit 1
+  diff -u - "$STUB_LOG" <<'EOF'
+systemctl daemon-reload
+systemctl enable --now flaresolverr-go-watchdog.timer
+systemctl is-active --quiet flaresolverr-go-ctl.service
+systemctl enable flaresolverr-go-ctl.service
+nginx -t
+systemctl reload nginx
+systemctl restart flaresolverr-go
+curl -fsS --max-time 4 http://127.0.0.1:8191/health
+systemd-run --quiet --collect --on-active=15s systemctl restart flaresolverr-go-ctl.service
+EOF
+
+  # A second pass leaves healthy services running. An update forces exactly one restart.
+  : > "$STUB_LOG"
+  "$T/MANAGER" apply-tuning
+  ! grep -Eq '^(systemctl (start|restart) |systemd-run )' "$STUB_LOG" || exit 1
+  : > "$STUB_LOG"
+  "$T/MANAGER" update
+  grep -Fqx 'FS_VERSION=vTest' "$T/CONFIG"
+  [[ "$(grep -E '^(download |systemctl restart |systemd-run |curl -fsS )' "$STUB_LOG")" == 'download vTest
+systemctl restart flaresolverr-go
+curl -fsS --max-time 4 http://127.0.0.1:8191/health' ]]
+
+  sed -i 's|^BROWSER_PATH=.*|BROWSER_PATH=/usr/bin/google-chrome-stable|' "$T/ENVFILE"
+  : > "$STUB_LOG"
+  STUB_ACTIVE_RC=3 "$T/MANAGER" apply-tuning
+  grep -Fqx "BROWSER_PATH=$T/chrome" "$T/ENVFILE"
+  grep -Fqx 'systemctl start flaresolverr-go-ctl.service' "$STUB_LOG"
+  ! grep -Eq '^(systemctl restart flaresolverr-go-ctl|systemd-run )' "$STUB_LOG" || exit 1
+)
 
 # Control daemon: run the extracted CTL against mock /proc files, node.conf, /health server and stubs.
 heredoc "$ROOT/install_flaresolverr_go.sh" CTL > "$T/ctl"

@@ -428,7 +428,7 @@ docker network rm aio-proxy-net 2>/dev/null || true
 
 ---
 
-## 13. 独立部署 FlareSolverr-Go（低配 VPS）
+## 13. 独立部署 FlareSolverr-Go（1C1G 至高配多核自适应）
 
 此部署模块使用上游 [Rorqualx/FlareSolverr-Go](https://github.com/Rorqualx/flaresolverr-go)，与仓库现有 `install.sh` / `install_docker.sh` 的 AIO Docker 部署相互独立，不修改现有安装流程。
 
@@ -442,23 +442,29 @@ docker network rm aio-proxy-net 2>/dev/null || true
 - 公网默认 TCP `52783`，可修改为 `49152-65535` 范围内的高位端口。
 - 保持原版 FlareSolverr `/v1` API 格式，爬虫客户端无需更改调用协议。
 
-### 13.2 1C1G 默认配置
+### 13.2 硬件自适应资源与代理出口配置
 
-安装器使用以下资源与缓存配置，避免直接采用上游较大的默认浏览器池：
+安装器与 `flaresolverr-go.sh apply-tuning` 会按宿主机 `MemTotal` 与逻辑 CPU 核数（`compute_tuning`）自动计算浏览器池并发、内存水位及线程上限，兼顾 `1C1G` 低配节点防 OOM 与高配多核节点（如 `8C16G` / `8C32G` 代理载体节点）满载吞吐：
 
-| 配置 | 默认值 |
-|---|---:|
-| `BROWSER_POOL_SIZE` | `1` |
-| `MAX_SESSIONS` | `1` |
-| `MAX_MEMORY_MB` | `600` |
-| systemd `MemoryHigh` | `700M` |
-| systemd `MemoryMax` | `850M` |
-| `CLEARANCE_CACHE_ENABLED` | `true` |
-| `CLEARANCE_TTL` | `25m` |
+| 关键配置 | 默认策略 / 取值 |
+|---|---|
+| `HEADLESS` | `true`（原生无头模式，免除常态 Xvfb 渲染 CPU 开销） |
+| `EGRESS_GUARD` | `true`（启用进程内回环代理转发器 `guardproxy`，支持每请求动态传入带账号密码的 `http` / `https` / `socks5` 出口代理并保持 Chromium 原生 TLS 指纹与实例池复用） |
+| `BROWSER_POOL_SIZE` / `MAX_SESSIONS` | `clamp(min(cpu_cores, (mem_mb - reserve) / 1200), 1, 16)`（`<1.5G` 预留 `110M`，`>=1.5G` 预留 `400M`） |
+| systemd `MemoryMax` | `max(750M, floor((mem_mb - reserve) / 50) * 50M)`（严格高于 `MAX_MEMORY_MB`，取消 `CPUQuota` 限流与 `MemoryHigh`） |
+| `MAX_MEMORY_MB` | `clamp(MemoryMax - headroom, 650, 16384)`（`<1.5G` 留出 `100M` 缓冲，`>=1.5G` 留出 `350M` 缓冲，确保应用层软回收早于 systemd OOM-Kill 触发） |
+| systemd `TasksMax` | `512 * (BROWSER_POOL_SIZE + 1)` |
+| `RATE_LIMIT_ENABLED` | `false`（由外层 Nginx BasicAuth 鉴权与爬虫调度器限速，避免单载体高并发被内置 `300 RPM` 误杀 `429`） |
+| `CLEARANCE_CACHE_ENABLED` / `CLEARANCE_TTL` | `true` / `25m` |
 | `PROXY_STRATEGY` | `sticky-domain` |
-| `MAX_TIMEOUT` | `300s` |
+| `MAX_TIMEOUT` | `90s` |
 
-单浏览器池优先保证常驻浏览器复用，减少重复启动成本；Clearance 缓存用于在有效期内复用域名对应的 `cf_clearance` 和 User-Agent。首次挑战是否能在 5–10 秒内完成取决于目标站、出口 IP、网络和挑战类型，不作固定耗时保证。1C1G 节点建议先按单任务方式压测。
+典型机型自适应结果参考：
+- `1C1G`（`929–964 MB`）：`BROWSER_POOL_SIZE=1`，`MemoryMax=800M–850M`，`MAX_MEMORY_MB=700–750`，`TasksMax=1024`
+- `2C2G`（`1974 MB`）：`BROWSER_POOL_SIZE=1`（解除 `CPUQuota` 双核满速求解），`MemoryMax=1550M`，`MAX_MEMORY_MB=1200`，`TasksMax=1024`
+- `2C4G`（`3903 MB`）：`BROWSER_POOL_SIZE=2`，`MemoryMax=3500M`，`MAX_MEMORY_MB=3150`，`TasksMax=1536`
+- `6C11G`（`10922 MB`）：`BROWSER_POOL_SIZE=6`，`MemoryMax=10500M`，`MAX_MEMORY_MB=10150`，`TasksMax=3584`
+- `8C16G`（`15962 MB`）：`BROWSER_POOL_SIZE=8`，`MemoryMax=15550M`，`MAX_MEMORY_MB=15200`，`TasksMax=4608`
 
 ### 13.3 一键安装
 
@@ -521,6 +527,7 @@ sudo flaresolverr-go.sh test-target 'https://czbooks.net/n/s6kfa8/s6og98fd?chapt
 sudo flaresolverr-go.sh set-port 53821
 sudo flaresolverr-go.sh set-credentials
 sudo flaresolverr-go.sh update
+sudo flaresolverr-go.sh apply-tuning
 sudo flaresolverr-go.sh refresh-scripts
 sudo flaresolverr-go.sh uninstall
 ```
@@ -530,7 +537,8 @@ sudo flaresolverr-go.sh uninstall
 - 测试输出客户端耗时、求解器耗时、目标 HTTP 状态和 Cookie 名称，不输出 Cookie 值。
 - `set-port`：修改 Nginx 公网监听端口；需要同步调整系统防火墙和云安全组。
 - `set-credentials`：交互式修改用户名/密码，密码不回显。
-- `update`：下载并校验固定版本的上游二进制，保留现有账号、端口和环境配置。
+- `update`：自动先执行 `refresh-scripts` 拉取最新脚本，再下载校验固定版本上游二进制并串联 `apply-tuning` 完成单次平滑重启与硬件参数收敛。
+- `apply-tuning`：按当前机器硬件重新计算并收敛环境配置、真实浏览器二进制路径、systemd 资源参数、自愈看门狗与 `/_node/*` 本地控制守护进程（当控制面脚本变更且处于运行态时通过 `systemd-run` 延迟异步重启，避免远程 `POST /_node/update` 自杀断连）。
 - `refresh-scripts`：刷新本地安装器和管理脚本。
 - `uninstall`：只删除 FlareSolverr-Go 自身文件、服务和 Nginx 配置；保留 Nginx、Chromium、Xvfb 软件包及其他站点。
 

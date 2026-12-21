@@ -47,6 +47,31 @@ EOF
 valid_port(){
   [[ ${1:-} =~ ^[0-9]{5}$ ]] && (( 10#${1} >= 49152 && 10#${1} <= 65535 ))
 }
+compute_tuning(){
+  local mem_mb cpu_cores reserve headroom
+  mem_mb="$(awk '/^MemTotal:/{print int($2/1024); exit}' "${FS_PROC_MEMINFO:-/proc/meminfo}")" || die "Cannot read total memory."
+  [[ "$mem_mb" =~ ^[0-9]+$ ]] && (( mem_mb > 0 )) || die "Invalid total memory (MiB): $mem_mb"
+  cpu_cores="${FS_NPROC:-$(nproc)}" || die "Cannot read CPU count."
+  [[ "$cpu_cores" =~ ^[0-9]+$ ]] && (( cpu_cores > 0 )) || die "Invalid CPU count: $cpu_cores"
+
+  if (( mem_mb < 1500 )); then
+    reserve=110
+    headroom=100
+  else
+    reserve=400
+    headroom=350
+  fi
+  FS_TUNE_POOL=$(( (mem_mb - reserve) / 1200 ))
+  (( FS_TUNE_POOL > cpu_cores )) && FS_TUNE_POOL=$cpu_cores
+  (( FS_TUNE_POOL < 1 )) && FS_TUNE_POOL=1
+  (( FS_TUNE_POOL > 16 )) && FS_TUNE_POOL=16
+  FS_TUNE_MEMMAX_MB=$(( (mem_mb - reserve) / 50 * 50 ))
+  (( FS_TUNE_MEMMAX_MB < 750 )) && FS_TUNE_MEMMAX_MB=750
+  FS_TUNE_MAXMEM_MB=$(( FS_TUNE_MEMMAX_MB - headroom ))
+  (( FS_TUNE_MAXMEM_MB < 650 )) && FS_TUNE_MAXMEM_MB=650
+  (( FS_TUNE_MAXMEM_MB > 16384 )) && FS_TUNE_MAXMEM_MB=16384
+  FS_TUNE_TASKS_MAX=$(( 512 * (FS_TUNE_POOL + 1) ))
+}
 get_public_ip(){
   curl -4fsS --connect-timeout 3 --max-time 8 https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true
 }
@@ -153,6 +178,7 @@ else
   die "This installer currently supports Debian 12/13 and Ubuntu 22.04/24.04."
 fi
 
+compute_tuning
 read -r -s -p "API password for user '$USERNAME': " PASSWORD; echo
 read -r -s -p "Confirm API password: " PASSWORD_CONFIRM; echo
 [[ -n "$PASSWORD" && "$PASSWORD" == "$PASSWORD_CONFIRM" ]] || die "Password is empty or the confirmation does not match."
@@ -162,7 +188,11 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update
 if [[ "$ID" == "debian" ]]; then
   apt-get install -y ca-certificates curl nginx apache2-utils python3 chromium xvfb xauth iproute2
-  BROWSER_BIN="$(command -v chromium || true)"
+  if [[ -x /usr/lib/chromium/chromium ]]; then
+    BROWSER_BIN="/usr/lib/chromium/chromium"
+  else
+    BROWSER_BIN="$(command -v chromium || true)"
+  fi
 else
   if [[ "$ARCH" != "x86_64" && "$ARCH" != "amd64" ]]; then
     die "Ubuntu ARM64 browser packaging is not validated by this installer; use Debian 12/13 ARM64."
@@ -174,7 +204,11 @@ else
   echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" > /etc/apt/sources.list.d/google-chrome.list
   apt-get update
   apt-get install -y google-chrome-stable
-  BROWSER_BIN="$(command -v google-chrome-stable || true)"
+  if [[ -x /opt/google/chrome/chrome ]]; then
+    BROWSER_BIN="/opt/google/chrome/chrome"
+  else
+    BROWSER_BIN="$(command -v google-chrome-stable || true)"
+  fi
 fi
 [[ -n "$BROWSER_BIN" && -x "$BROWSER_BIN" ]] || die "Chromium/Chrome executable was not found after package installation."
 for cmd in curl nginx htpasswd Xvfb xauth ss sha256sum tar python3; do
@@ -215,14 +249,15 @@ cat > "$ENVFILE" <<EOF
 HOST=127.0.0.1
 PORT=8191
 HEADLESS=true
+EGRESS_GUARD=true
 BROWSER_PATH=$BROWSER_BIN
 BROWSER_SANDBOX=false
-BROWSER_POOL_SIZE=1
+BROWSER_POOL_SIZE=$FS_TUNE_POOL
 BROWSER_POOL_TIMEOUT=45s
-MAX_MEMORY_MB=1200
+MAX_MEMORY_MB=$FS_TUNE_MAXMEM_MB
 SESSION_TTL=25m
 SESSION_CLEANUP_INTERVAL=1m
-MAX_SESSIONS=1
+MAX_SESSIONS=$FS_TUNE_POOL
 CLEARANCE_CACHE_ENABLED=true
 CLEARANCE_TTL=25m
 DEFAULT_TIMEOUT=60s
@@ -233,7 +268,7 @@ LOG_HTML=false
 DASHBOARD_ENABLED=false
 TRUST_PROXY=true
 TRUSTED_PROXIES=127.0.0.1/32
-RATE_LIMIT_ENABLED=true
+RATE_LIMIT_ENABLED=false
 RATE_LIMIT_RPM=300
 EOF
 chmod 0640 "$ENVFILE"
@@ -315,9 +350,8 @@ TimeoutStartSec=240
 TimeoutStopSec=45
 KillMode=mixed
 LimitNOFILE=65535
-TasksMax=1024
-CPUQuota=100%
-MemoryMax=850M
+TasksMax=$FS_TUNE_TASKS_MAX
+MemoryMax=${FS_TUNE_MEMMAX_MB}M
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

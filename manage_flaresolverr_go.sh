@@ -42,6 +42,31 @@ load(){
 valid_port(){
   [[ ${1:-} =~ ^[0-9]{5}$ ]] && (( 10#${1} >= 49152 && 10#${1} <= 65535 ))
 }
+compute_tuning(){
+  local mem_mb cpu_cores reserve headroom
+  mem_mb="$(awk '/^MemTotal:/{print int($2/1024); exit}' "${FS_PROC_MEMINFO:-/proc/meminfo}")" || die "Cannot read total memory."
+  [[ "$mem_mb" =~ ^[0-9]+$ ]] && (( mem_mb > 0 )) || die "Invalid total memory (MiB): $mem_mb"
+  cpu_cores="${FS_NPROC:-$(nproc)}" || die "Cannot read CPU count."
+  [[ "$cpu_cores" =~ ^[0-9]+$ ]] && (( cpu_cores > 0 )) || die "Invalid CPU count: $cpu_cores"
+
+  if (( mem_mb < 1500 )); then
+    reserve=110
+    headroom=100
+  else
+    reserve=400
+    headroom=350
+  fi
+  FS_TUNE_POOL=$(( (mem_mb - reserve) / 1200 ))
+  (( FS_TUNE_POOL > cpu_cores )) && FS_TUNE_POOL=$cpu_cores
+  (( FS_TUNE_POOL < 1 )) && FS_TUNE_POOL=1
+  (( FS_TUNE_POOL > 16 )) && FS_TUNE_POOL=16
+  FS_TUNE_MEMMAX_MB=$(( (mem_mb - reserve) / 50 * 50 ))
+  (( FS_TUNE_MEMMAX_MB < 750 )) && FS_TUNE_MEMMAX_MB=750
+  FS_TUNE_MAXMEM_MB=$(( FS_TUNE_MEMMAX_MB - headroom ))
+  (( FS_TUNE_MAXMEM_MB < 650 )) && FS_TUNE_MAXMEM_MB=650
+  (( FS_TUNE_MAXMEM_MB > 16384 )) && FS_TUNE_MAXMEM_MB=16384
+  FS_TUNE_TASKS_MAX=$(( 512 * (FS_TUNE_POOL + 1) ))
+}
 get_public_ip(){
   curl -4fsS --connect-timeout 3 --max-time 8 https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true
 }
@@ -209,7 +234,7 @@ Commands:
   test-target [URL] [MS]         Test a target URL; default is czbooks, 120000ms
   set-credentials [NEW_USER]     Change API username/password
   set-port PORT                  Change public port (49152-65535)
-  update                         Update pinned FlareSolverr-Go binary
+  update                         Refresh scripts, update the pinned binary and apply tuning
   apply-tuning                   Apply latest env/cgroup tuning; install/enable watchdog and control daemon
   refresh-scripts                Refresh local installer and manager scripts
   uninstall                      Remove FlareSolverr-Go only
@@ -312,17 +337,22 @@ EOF
     ;;
   update)
     root; load
+    if [[ "${FS_UPDATE_REFRESHED:-0}" != "1" ]]; then
+      "$MANAGER" refresh-scripts
+      FS_UPDATE_REFRESHED=1 exec "$MANAGER" update
+    fi
     echo "Updating FlareSolverr-Go to pinned $VERSION..."
     download_binary
-    systemctl restart "$APP"
-    wait_internal_health || die "Updated binary installed but service health check failed. Inspect journalctl."
     sed -i "s/^FS_VERSION=.*/FS_VERSION=$VERSION/" "$CONFIG"
-    echo "Updated to $VERSION. Credentials, port and settings were preserved."
+    FS_FORCE_RESTART=1 exec "$MANAGER" apply-tuning
     ;;
   apply-tuning)
     root; load
-    changed=0
-    for kv in MAX_MEMORY_MB=1200 MAX_TIMEOUT=90s; do
+    compute_tuning
+    changed="${FS_FORCE_RESTART:-0}"
+    for kv in HEADLESS=true EGRESS_GUARD=true BROWSER_POOL_SIZE="$FS_TUNE_POOL" \
+              MAX_MEMORY_MB="$FS_TUNE_MAXMEM_MB" MAX_SESSIONS="$FS_TUNE_POOL" \
+              MAX_TIMEOUT=90s RATE_LIMIT_ENABLED=false; do
       grep -Fqx "$kv" "$ENVFILE" && continue
       if grep -q "^${kv%%=*}=" "$ENVFILE"; then
         sed -i "s/^${kv%%=*}=.*/$kv/" "$ENVFILE"
@@ -331,16 +361,28 @@ EOF
       fi
       changed=1
     done
-    if ! grep -Fqx 'TasksMax=1024' "$UNIT"; then
-      if grep -q '^TasksMax=' "$UNIT"; then
-        sed -i 's/^TasksMax=.*/TasksMax=1024/' "$UNIT"
-      else
-        sed -i '/^\[Service\]$/a TasksMax=1024' "$UNIT"
-      fi
+    browser_path="$(sed -n 's/^BROWSER_PATH=//p' "$ENVFILE")"
+    case "$browser_path" in
+      /usr/bin/chromium) real_bin="${FS_REAL_CHROMIUM_BIN:-/usr/lib/chromium/chromium}" ;;
+      /usr/bin/google-chrome-stable) real_bin="${FS_REAL_CHROME_BIN:-/opt/google/chrome/chrome}" ;;
+      *) real_bin="" ;;
+    esac
+    if [[ -x "$real_bin" ]]; then
+      sed -i "s|^BROWSER_PATH=.*|BROWSER_PATH=$real_bin|" "$ENVFILE"
       changed=1
     fi
-    if grep -q '^MemoryHigh=' "$UNIT"; then
-      sed -i '/^MemoryHigh=/d' "$UNIT"
+    service="$(sed -n '/^\[Service\]$/,/^\[/p' "$UNIT")"
+    for kv in TasksMax="$FS_TUNE_TASKS_MAX" MemoryMax="${FS_TUNE_MEMMAX_MB}M"; do
+      grep -Fqx "$kv" <<<"$service" && continue
+      if grep -q "^${kv%%=*}=" <<<"$service"; then
+        sed -i "/^\[Service\]$/,/^\[/s/^${kv%%=*}=.*/$kv/" "$UNIT"
+      else
+        sed -i "/^\[Service\]$/a $kv" "$UNIT"
+      fi
+      changed=1
+    done
+    if grep -Eq '^(MemoryHigh|CPUQuota)=' "$UNIT"; then
+      sed -i -E '/^(MemoryHigh|CPUQuota)=/d' "$UNIT"
       changed=1
     fi
     cat > "$WATCHDOG" <<'EOF'
@@ -562,9 +604,11 @@ EOF
     [[ "$ctl_old" == "$(cat "$CTL" "$CTL_SERVICE")" ]] || ctl_changed=1
     systemctl daemon-reload
     systemctl enable --now flaresolverr-go-watchdog.timer
+    ctl_was_active=0
+    systemctl is-active --quiet flaresolverr-go-ctl.service && ctl_was_active=1
     systemctl enable flaresolverr-go-ctl.service
-    if (( ctl_changed )) || ! systemctl is-active --quiet flaresolverr-go-ctl.service; then
-      systemctl restart flaresolverr-go-ctl.service
+    if (( ! ctl_was_active )); then
+      systemctl start flaresolverr-go-ctl.service
     fi
     if ! grep -Fq 'location /_node/' "$NGINX_CONF"; then
       cp -a "$NGINX_CONF" "$NGINX_CONF.bak"
@@ -619,6 +663,10 @@ EOF
       echo "Restarting $APP..."
       systemctl restart "$APP"
       wait_internal_health || die "Service did not become healthy after tuning. Inspect journalctl."
+    fi
+    # POST /_node/update runs in the control daemon's cgroup. Let it reply before restarting.
+    if (( ctl_was_active && ctl_changed )); then
+      systemd-run --quiet --collect --on-active=15s systemctl restart flaresolverr-go-ctl.service
     fi
     echo "Tuning applied; watchdog timer and control daemon enabled."
     ;;
