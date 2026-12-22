@@ -9,6 +9,7 @@ grep -q '52783' <<<"$INSTALL_HELP"
 grep -q '49152-65535' <<<"$INSTALL_HELP"
 grep -Fqx 'HEADLESS=true' "$ROOT/install_flaresolverr_go.sh"
 grep -Fqx 'EGRESS_GUARD=true' "$ROOT/install_flaresolverr_go.sh"
+grep -Fqx 'ALLOW_LOCAL_PROXIES=true' "$ROOT/install_flaresolverr_go.sh"
 grep -Fqx 'BROWSER_POOL_SIZE=$FS_TUNE_POOL' "$ROOT/install_flaresolverr_go.sh"
 grep -Fqx 'MAX_MEMORY_MB=$FS_TUNE_MAXMEM_MB' "$ROOT/install_flaresolverr_go.sh"
 grep -Fqx 'MAX_TIMEOUT=90s' "$ROOT/install_flaresolverr_go.sh"
@@ -30,6 +31,7 @@ grep -q 'Xvfb' "$ROOT/install_flaresolverr_go.sh"
 grep -q 'install -d -m 0755 /usr/local/libexec' "$ROOT/install_flaresolverr_go.sh"
 grep -q 'test-target' <<<"$MANAGE_HELP"
 grep -q 'set-port' <<<"$MANAGE_HELP"
+grep -Fq 'set-pool <1-16|auto>' <<<"$MANAGE_HELP"
 grep -q 'set-credentials' <<<"$MANAGE_HELP"
 grep -q 'refresh-scripts' <<<"$MANAGE_HELP"
 grep -q 'apply-tuning' <<<"$MANAGE_HELP"
@@ -49,6 +51,7 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 
 # Check the exact function source before exercising both scripts' sizing rules.
+unset FS_POOL_SIZE
 tuning="$(sed -n '/^compute_tuning(){/,/^}/p' "$ROOT/install_flaresolverr_go.sh")"
 [[ -n "$tuning" && "$tuning" == "$(sed -n '/^compute_tuning(){/,/^}/p' "$ROOT/manage_flaresolverr_go.sh")" ]]
 (
@@ -69,6 +72,21 @@ tuning="$(sed -n '/^compute_tuning(){/,/^}/p' "$ROOT/install_flaresolverr_go.sh"
 16345088 8 8 15550 15200 4608
 32768000 8 8 31600 16384 4608
 EOF
+  # The override can lower or exceed the CPU cap without changing memory limits.
+  while read -r override pool tasks; do
+    FS_POOL_SIZE="$override" FS_NPROC=8 compute_tuning
+    [[ "$FS_TUNE_POOL" == "$pool" && "$FS_TUNE_TASKS_MAX" == "$tasks" &&
+       "$FS_TUNE_MEMMAX_MB" == 31600 && "$FS_TUNE_MAXMEM_MB" == 16384 ]]
+  done <<'EOF'
+1   1  1024
+3   3  2048
+10  10 5632
+016 16 8704
+EOF
+  for invalid in 0 17 abc; do
+    if (FS_POOL_SIZE="$invalid" FS_NPROC=8 compute_tuning) 2>"$T/stderr"; then exit 1; fi
+    grep -Fq "Invalid pool size (1-16): $invalid" "$T/stderr"
+  done
   if (FS_NPROC=0 compute_tuning) 2>"$T/stderr"; then exit 1; fi
   grep -Fq 'Invalid CPU count' "$T/stderr"
   if (FS_PROC_MEMINFO="$T/missing" FS_NPROC=1 compute_tuning) 2>"$T/stderr"; then exit 1; fi
@@ -87,8 +105,11 @@ for var in WATCHDOG WATCHDOG_SERVICE WATCHDOG_TIMER CTL CTL_SERVICE; do
   [[ -n "$body" && "$body" == "$(heredoc "$ROOT/manage_flaresolverr_go.sh" "$var")" ]]
 done
 for f in install_flaresolverr_go.sh manage_flaresolverr_go.sh; do
-  grep -Fq 'location /_node/' "$ROOT/$f"
-  grep -Fq 'proxy_pass http://127.0.0.1:8192/;' "$ROOT/$f"
+  grep -Fqx 'LimitNOFILE=65535' <<<"$(heredoc "$ROOT/$f" CTL_SERVICE)"
+  node="$(sed -n '/^    location \/_node\/ {/,/^    }/p' "$ROOT/$f")"
+  grep -Fq 'proxy_pass http://127.0.0.1:8192/;' <<<"$node"
+  grep -Fq 'proxy_send_timeout 650s;' <<<"$node"
+  grep -Fq 'proxy_read_timeout 650s;' <<<"$node"
 done
 heredoc "$ROOT/install_flaresolverr_go.sh" WATCHDOG > "$T/watchdog"
 chmod 0755 "$T/watchdog"
@@ -180,7 +201,7 @@ grep -Fq 'stuck (down) for 240s' "$T/stderr"
   sed -E -e 's@^([A-Z_]+)="(/|\$ETC/).*"$@\1="$T/\1"@' \
          -e 's@/dev/null@"$T/stderr"@g' "$ROOT/manage_flaresolverr_go.sh" > "$T/MANAGER"
   printf '#!/usr/bin/env bash\necho 0\n' > "$T/bin/id"
-  for cmd in nginx systemd-run; do
+  for cmd in nginx systemd-run ss; do
     cat > "$T/bin/$cmd" <<'EOF'
 #!/usr/bin/env bash
 echo "${0##*/} $*" >> "$STUB_LOG"
@@ -214,7 +235,7 @@ EOF
   : > "$T/CTL_SERVICE"
   : > "$STUB_LOG"
   "$T/MANAGER" apply-tuning
-  for kv in HEADLESS=true EGRESS_GUARD=true "BROWSER_PATH=$T/chromium" BROWSER_POOL_SIZE=2 \
+  for kv in HEADLESS=true EGRESS_GUARD=true ALLOW_LOCAL_PROXIES=true "BROWSER_PATH=$T/chromium" BROWSER_POOL_SIZE=2 \
             MAX_MEMORY_MB=3150 MAX_SESSIONS=2 MAX_TIMEOUT=90s RATE_LIMIT_ENABLED=false RATE_LIMIT_RPM=300; do
     grep -Fqx "$kv" "$T/ENVFILE"
   done
@@ -234,10 +255,53 @@ curl -fsS --max-time 4 http://127.0.0.1:8191/health
 systemd-run --quiet --collect --on-active=15s systemctl restart flaresolverr-go-ctl.service
 EOF
 
-  # A second pass leaves healthy services running. An update forces exactly one restart.
+  # A legacy /_node/ location is upgraded once, without restarting healthy services.
+  tuned_nginx="$(<"$T/NGINX_CONF")"
+  sed -i '/^    location \/_node\/ {/,/^    }/s/650s;/200s;/' "$T/NGINX_CONF"
+  grep -Fq 'proxy_send_timeout 200s;' "$T/NGINX_CONF"
+  grep -Fq 'proxy_read_timeout 200s;' "$T/NGINX_CONF"
   : > "$STUB_LOG"
   "$T/MANAGER" apply-tuning
+  [[ "$(<"$T/NGINX_CONF")" == "$tuned_nginx" ]]
+  [[ "$(grep -Fxc 'systemctl reload nginx' "$STUB_LOG")" == 1 ]]
   ! grep -Eq '^(systemctl (start|restart) |systemd-run )' "$STUB_LOG" || exit 1
+  : > "$STUB_LOG"
+  "$T/MANAGER" apply-tuning
+  ! grep -Eq '^(nginx -t|systemctl (start|restart|reload) |systemd-run )' "$STUB_LOG" || exit 1
+
+  # Persist one decimal override, reapply it without restarting, then restore auto.
+  chmod 0600 "$T/CONFIG"
+  config_meta="$(stat -c '%u:%g:%a' "$T/CONFIG")"
+  original_config="$(<"$T/CONFIG")"
+  "$T/MANAGER" set-pool 3
+  grep -Fqx 'FS_POOL_SIZE=3' "$T/CONFIG"
+  grep -Fqx 'BROWSER_POOL_SIZE=3' "$T/ENVFILE"
+  grep -Fqx 'MAX_SESSIONS=3' "$T/ENVFILE"
+  grep -Fqx 'TasksMax=2048' "$T/UNIT"
+  "$T/MANAGER" set-pool 010
+  [[ "$(grep '^FS_POOL_SIZE=' "$T/CONFIG")" == FS_POOL_SIZE=10 ]]
+  [[ "$(stat -c '%u:%g:%a' "$T/CONFIG")" == "$config_meta" ]]
+  [[ "$("$T/MANAGER" status)" == *' | Pool override: 10'* ]]
+  grep -Fqx 'BROWSER_POOL_SIZE=10' "$T/ENVFILE"
+  grep -Fqx 'MAX_SESSIONS=10' "$T/ENVFILE"
+  grep -Fqx 'TasksMax=5632' "$T/UNIT"
+  : > "$STUB_LOG"
+  for invalid in 0 17 abc ""; do
+    if "$T/MANAGER" set-pool "$invalid" 2>"$T/stderr"; then exit 1; fi
+    grep -Fq 'Usage: sudo flaresolverr-go.sh set-pool <1-16|auto>' "$T/stderr"
+  done
+  [[ ! -s "$STUB_LOG" && "$(grep '^FS_POOL_SIZE=' "$T/CONFIG")" == FS_POOL_SIZE=10 ]]
+  "$T/MANAGER" apply-tuning
+  ! grep -Eq '^(systemctl (start|restart) |systemd-run )' "$STUB_LOG" || exit 1
+  FS_POOL_SIZE=10 "$T/MANAGER" set-pool auto
+  [[ "$(<"$T/CONFIG")" == "$original_config" ]]
+  [[ "$(stat -c '%u:%g:%a' "$T/CONFIG")" == "$config_meta" ]]
+  [[ "$("$T/MANAGER" status)" == *' | Pool override: auto'* ]]
+  grep -Fqx 'BROWSER_POOL_SIZE=2' "$T/ENVFILE"
+  grep -Fqx 'MAX_SESSIONS=2' "$T/ENVFILE"
+  grep -Fqx 'TasksMax=1536' "$T/UNIT"
+
+  # An update forces exactly one restart.
   : > "$STUB_LOG"
   "$T/MANAGER" update
   grep -Fqx 'FS_VERSION=vTest' "$T/CONFIG"
@@ -273,7 +337,7 @@ echo "manager $*" >> "$STUB_LOG"
 EOF
 chmod 0755 "$T/ctlbin/systemctl" "$T/manager"
 cat > "$T/health.py" <<'EOF'
-import json, sys
+import json, socket, sys, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 BODY = json.dumps({"status": "ok", "version": "0.11.1", "pool": {"size": 1, "available": 1, "acquired": 3, "released": 3, "recycled": 0, "errors": 0}}).encode()
 class Health(BaseHTTPRequestHandler):
@@ -285,20 +349,47 @@ class Health(BaseHTTPRequestHandler):
         self.wfile.write(BODY)
     def log_message(self, *args):
         pass
+
+def serve_upstream():
+    while True:
+        client, _ = upstream.accept()
+        with client, client.makefile("rb") as request:
+            client.sendall(b"reply:" + request.read())
+
+upstream = socket.socket()
+upstream.bind(("127.0.0.1", int(sys.argv[2])))
+upstream.listen()
+threading.Thread(target=serve_upstream, daemon=True).start()
 HTTPServer(("127.0.0.1", int(sys.argv[1])), Health).serve_forever()
 EOF
 printf 'MemTotal:        2097152 kB\nMemFree:          262144 kB\nMemAvailable:    1048576 kB\nSwapTotal:       1048576 kB\nSwapFree:         524288 kB\n' > "$T/meminfo"
 echo '0.42 0.30 0.20 1/123 4567' > "$T/loadavg"
+cat > "$T/net_dev" <<'EOF'
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 999999999999 0 0 0 0 0 0 0 999999999999 0 0 0 0 0 0 0
+docker0: 888888888888 0 0 0 0 0 0 0 888888888888 0 0 0 0 0 0 0
+  eth0: 123456789 0 0 0 0 0 0 0 987654321 0 0 0 0 0 0 0
+  eth1: 1000 0 0 0 0 0 0 0 2000 0 0 0 0 0 0 0
+EOF
+cat > "$T/net_route" <<'EOF'
+Iface Destination Gateway  Flags RefCnt Use Metric Mask
+eth1  00000000    00000000 0001  0      0   1      00000000
+eth0  00000000    0100000A 0003  0      0   50     00000000
+eth1  00000000    0100010A 0003  0      0   100    00000000
+EOF
 printf 'FS_USER=niuniu\nFS_PORT=52783\nFS_VERSION=v0.10.0\n' > "$T/node.conf"
 : > "$T/ctl-calls"
-read -r CTL_PORT HEALTH_PORT < <(python3 -c '
+read -r CTL_PORT HEALTH_PORT UPSTREAM_PORT < <(python3 -c '
 import socket
-a, b = socket.socket(), socket.socket()
-a.bind(("127.0.0.1", 0)); b.bind(("127.0.0.1", 0))
-print(a.getsockname()[1], b.getsockname()[1])')
-python3 "$T/health.py" "$HEALTH_PORT" &
+sockets = [socket.socket() for _ in range(3)]
+for s in sockets:
+    s.bind(("127.0.0.1", 0))
+print(*(s.getsockname()[1] for s in sockets))')
+python3 "$T/health.py" "$HEALTH_PORT" "$UPSTREAM_PORT" &
 HEALTH_PID=$!
 FS_CTL_PORT="$CTL_PORT" FS_PROC_MEMINFO="$T/meminfo" FS_PROC_LOADAVG="$T/loadavg" FS_NODE_CONF="$T/node.conf" \
+  FS_PROC_NET_DEV="$T/net_dev" FS_PROC_NET_ROUTE="$T/net_route" FS_RELAY_PORT=0 FS_TEST_UPSTREAM="127.0.0.1:$UPSTREAM_PORT" \
   FS_INTERNAL_HEALTH_URL="http://127.0.0.1:$HEALTH_PORT/health" FS_WATCHDOG_STATE="$T/ctl-state" \
   FS_MANAGER_BIN="$T/manager" FS_HEALTH_WAIT_SECS=5 STUB_LOG="$T/ctl-calls" PATH="$T/ctlbin:$PATH" \
   "$T/ctl" 2>"$T/ctl-stderr" &
@@ -307,18 +398,77 @@ trap 'set +e; kill "$CTL_PID" "$HEALTH_PID" 2>/dev/null; wait "$CTL_PID" "$HEALT
 wait_http(){ for _ in $(seq 1 50); do curl -s -o /dev/null "$1" && return 0; sleep 0.1; done; return 1; }
 wait_http "http://127.0.0.1:$HEALTH_PORT/health"
 wait_http "http://127.0.0.1:$CTL_PORT/status"
-ctl_req(){ curl -sS -X "$1" -o "$T/body" -w '%{http_code}' "http://127.0.0.1:$CTL_PORT$2"; }
+ctl_req(){ curl -sS -X "$1" -o "$T/body" -w '%{http_code}' "http://127.0.0.1:$CTL_PORT$2" "${@:3}"; }
 
 [[ "$(ctl_req GET /status)" == 200 ]]
-python3 - "$T/body" <<'PY'
-import json, sys
+python3 - "$T/body" "$CTL_PORT" "$UPSTREAM_PORT" "$HEALTH_PORT" <<'PY'
+import http.client, json, socket, sys, uuid
+from urllib.parse import urlsplit
+
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 uptime = d.pop("uptime_secs")
 assert isinstance(uptime, int) and uptime > 0, uptime
+epoch = d.pop("meter_epoch")
+assert uuid.UUID(epoch).version == 4, epoch
 assert d == {"ok": True, "version": "v0.11.1", "service_state": "active", "watchdog_state": "active",
              "load_1m": 0.42, "mem_total_mb": 2048, "mem_avail_mb": 1024, "swap_total_mb": 1024, "swap_used_mb": 512,
+             "host_rx_bytes": 123456789, "host_tx_bytes": 987654321, "proxy_traffic": [],
              "pool": {"size": 1, "available": 1, "acquired": 3, "released": 3, "recycled": 0, "errors": 0}}, d
+
+def ctl(path, body=None, expected=200):
+    conn = http.client.HTTPConnection("127.0.0.1", int(sys.argv[2]), timeout=5)
+    if isinstance(body, dict):
+        body = json.dumps(body)
+    conn.request("GET" if body is None else "POST", path, body)
+    resp = conn.getresponse()
+    data = json.load(resp)
+    conn.close()
+    assert resp.status == expected, (resp.status, data)
+    if expected == 200:
+        assert data["ok"] is True and data["meter_epoch"] == epoch, data
+    else:
+        assert data["ok"] is False and data["error"], data
+    return data
+
+proxy = {"proxy_id": 42, "subscription_id": 7, "endpoint": f"http://127.0.0.1:{sys.argv[3]}"}
+for invalid in (b"", b"{", b"[]", dict(proxy, proxy_id=0), dict(proxy, proxy_id=True),
+                dict(proxy, subscription_id=False), dict(proxy, endpoint="http://user:pass@host:80"),
+                dict(proxy, endpoint="https://host:443")):
+    ctl("/relay", invalid, 400)
+
+first = ctl("/relay", proxy)
+local = urlsplit(first["local_url"])
+assert local.scheme == "http" and local.hostname == "127.1.1.43" and local.port, first
+assert first["tx_bytes"] == first["rx_bytes"] == 0, first
+request = b"relay request\x00" * 3000
+reply = b"reply:" + request
+with socket.create_connection((local.hostname, local.port), timeout=5) as sock:
+    sock.sendall(request)
+    sock.shutdown(socket.SHUT_WR)
+    with sock.makefile("rb") as stream:
+        assert stream.read() == reply
+counts = {"tx_bytes": len(request), "rx_bytes": len(reply)}
+assert ctl("/relay", proxy) == {**first, **counts}
+traffic = [{"proxy_id": 42, "subscription_id": 7, **counts}]
+assert ctl("/status")["proxy_traffic"] == traffic
+
+blocked = ctl("/relay", {"proxy_id": 43, "endpoint": f"http://127.0.0.1:{sys.argv[4]}"})
+local = urlsplit(blocked["local_url"])
+assert local.hostname == "127.1.1.44", blocked
+with socket.create_connection((local.hostname, local.port), timeout=5) as sock:
+    try:
+        sock.sendall(b"GET /health HTTP/1.0\r\n\r\n")
+        received = sock.recv(1)
+    except (ConnectionResetError, BrokenPipeError):
+        # Closing a socket with unread request data can reset the connection.
+        received = b""
+    assert received == b"", received
+traffic.append({"proxy_id": 43, "subscription_id": None, "tx_bytes": 0, "rx_bytes": 0})
+assert ctl("/status")["proxy_traffic"] == traffic
 PY
+[[ "$(ctl_req GET /relay)" == 405 ]]
+[[ "$(ctl_req POST /relay)" == 400 ]]
+[[ "$(ctl_req POST /relay -H 'Content-Length: 65537')" == 400 ]]
 echo 'busy:1/0 1' > "$T/ctl-state"
 [[ "$(ctl_req POST /restart)" == 200 ]]
 [[ ! -e "$T/ctl-state" ]]
@@ -335,8 +485,18 @@ grep -Fq '"not found"' "$T/body"
 curl -sS -X POST -o "$T/body1" -w '%{http_code}' "http://127.0.0.1:$CTL_PORT/restart" > "$T/code1" &
 FIRST_PID=$!
 for _ in $(seq 1 100); do grep -q '^systemctl restart' "$T/ctl-calls" && break; sleep 0.02; done
+[[ "$(ctl_req POST /relay -d '{"proxy_id":1,"endpoint":"socks5://127.0.0.1:'"$UPSTREAM_PORT"'"}')" == 200 ]]
 [[ "$(ctl_req POST /restart)" == 409 ]]
 grep -Fq '"node action already in progress"' "$T/body"
 wait "$FIRST_PID"
 [[ "$(<"$T/code1")" == 200 ]]
+# Without a default route, only the two physical interfaces contribute.
+: > "$T/net_route"
+[[ "$(ctl_req GET /status)" == 200 ]]
+python3 - "$T/body" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert (d["host_rx_bytes"], d["host_tx_bytes"]) == (123457789, 987656321), d
+assert [e["proxy_id"] for e in d["proxy_traffic"]] == [1, 42, 43], d
+PY
 echo "FlareSolverr-Go installer and manager checks passed."

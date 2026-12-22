@@ -61,10 +61,15 @@ compute_tuning(){
     reserve=400
     headroom=350
   fi
-  FS_TUNE_POOL=$(( (mem_mb - reserve) / 1200 ))
-  (( FS_TUNE_POOL > cpu_cores )) && FS_TUNE_POOL=$cpu_cores
-  (( FS_TUNE_POOL < 1 )) && FS_TUNE_POOL=1
-  (( FS_TUNE_POOL > 16 )) && FS_TUNE_POOL=16
+  if [[ -n "${FS_POOL_SIZE:-}" ]]; then
+    [[ "$FS_POOL_SIZE" =~ ^[0-9]+$ ]] && (( 10#$FS_POOL_SIZE >= 1 && 10#$FS_POOL_SIZE <= 16 )) || die "Invalid pool size (1-16): $FS_POOL_SIZE"
+    FS_TUNE_POOL=$(( 10#$FS_POOL_SIZE ))
+  else
+    FS_TUNE_POOL=$(( (mem_mb - reserve) / 1200 ))
+    (( FS_TUNE_POOL > cpu_cores )) && FS_TUNE_POOL=$cpu_cores
+    (( FS_TUNE_POOL < 1 )) && FS_TUNE_POOL=1
+    (( FS_TUNE_POOL > 16 )) && FS_TUNE_POOL=16
+  fi
   FS_TUNE_MEMMAX_MB=$(( (mem_mb - reserve) / 50 * 50 ))
   (( FS_TUNE_MEMMAX_MB < 750 )) && FS_TUNE_MEMMAX_MB=750
   FS_TUNE_MAXMEM_MB=$(( FS_TUNE_MEMMAX_MB - headroom ))
@@ -250,6 +255,7 @@ HOST=127.0.0.1
 PORT=8191
 HEADLESS=true
 EGRESS_GUARD=true
+ALLOW_LOCAL_PROXIES=true
 BROWSER_PATH=$BROWSER_BIN
 BROWSER_SANDBOX=false
 BROWSER_POOL_SIZE=$FS_TUNE_POOL
@@ -430,17 +436,193 @@ EOF
 
 cat > "$CTL" <<'EOF'
 #!/usr/bin/env python3
+import errno
+import ipaddress
 import json
 import os
+import socket
 import subprocess
 import threading
 import time
+import urllib.parse
 import urllib.request
+import uuid
+from contextlib import suppress
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HEALTH_URL = os.environ.get("FS_INTERNAL_HEALTH_URL", "http://127.0.0.1:8191/health")
-ROUTES = {"/status": "GET", "/restart": "POST", "/update": "POST"}
+METER_EPOCH = str(uuid.uuid4())
+ROUTES = {"/status": "GET", "/relay": "POST", "/restart": "POST", "/update": "POST"}
 ACTION_LOCK = threading.Lock()
+
+
+def read_host_net_bytes() -> tuple[int, int]:
+    dev = {}
+    with open(os.environ.get("FS_PROC_NET_DEV", "/proc/net/dev"), encoding="utf-8") as f:
+        for line in f:
+            if ":" in line:
+                iface, rest = line.split(":", 1)
+                cols = rest.split()
+                if len(cols) >= 9:
+                    dev[iface.strip()] = (int(cols[0]), int(cols[8]))
+
+    route_path = os.environ.get("FS_PROC_NET_ROUTE", "/proc/net/route")
+    best_iface = best_rank = None
+    if os.access(route_path, os.R_OK):
+        with open(route_path, encoding="utf-8") as f:
+            next(f, None)
+            for line in f:
+                cols = line.split()
+                if len(cols) >= 8 and cols[1] == "00000000" and cols[0] in dev:
+                    rank = ((int(cols[3], 16) & 0x2) == 0, int(cols[6]))
+                    if best_rank is None or rank < best_rank:
+                        best_iface, best_rank = cols[0], rank
+    if best_iface is not None:
+        return dev[best_iface]
+
+    rx = tx = 0
+    for iface, (received, sent) in dev.items():
+        if iface != "lo" and not iface.startswith(("docker", "veth", "br-", "virbr", "tun", "tap", "wg", "tailscale")):
+            rx += received
+            tx += sent
+    return rx, tx
+
+
+def proxy_loopback_ip(proxy_id: int) -> str:
+    if not isinstance(proxy_id, int) or isinstance(proxy_id, bool) or not 1 <= proxy_id <= 2097151:
+        raise ValueError("proxy_id must be an integer between 1 and 2097151")
+    b1 = ((proxy_id >> 14) & 127) + 1
+    b2 = ((proxy_id >> 7) & 127) + 1
+    b3 = (proxy_id & 127) + 1
+    return f"127.{b1}.{b2}.{b3}"
+
+
+def parse_upstream_endpoint(raw: str) -> tuple[str, str, int]:
+    if not isinstance(raw, str):
+        raise ValueError("endpoint must be a string")
+    u = urllib.parse.urlsplit(raw)
+    host, port = u.hostname, u.port
+    if (u.scheme not in ("http", "socks5") or u.username is not None or u.password is not None
+            or u.path not in ("", "/") or u.query or u.fragment or not host or port is None or not 1 <= port <= 65535):
+        raise ValueError("endpoint must be http://host:port or socks5://host:port")
+    return u.scheme, host, port
+
+
+def dial_validated_upstream(host: str, port: int) -> socket.socket:
+    infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError("upstream DNS resolution returned no addresses")
+    test_allow = os.environ.get("FS_TEST_UPSTREAM", "")
+    for _, _, _, _, sockaddr in infos:
+        ip = ipaddress.ip_address(sockaddr[0])
+        effective_ip = (ip.ipv4_mapped or ip) if ip.version == 6 else ip
+        if f"{effective_ip}:{port}" != test_allow and not effective_ip.is_global:
+            raise PermissionError(f"non-global upstream address blocked: {sockaddr[0]}")
+
+    for family, socktype, proto, _, sockaddr in infos:
+        sock = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            sock.settimeout(10.0)
+            sock.connect(sockaddr)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(None)
+            return sock
+        except OSError as exc:
+            if sock is not None:
+                sock.close()
+            last_error = exc
+    raise last_error
+
+
+@dataclass
+class RelayEntry:
+    proxy_id: int
+    subscription_id: int | None
+    scheme: str
+    host: str
+    port: int
+    bind_ip: str
+    bind_port: int
+    tx_bytes: int = 0
+    rx_bytes: int = 0
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def accept_clients(self, listener):
+        with listener:
+            while True:
+                try:
+                    client, _ = listener.accept()
+                except OSError as exc:
+                    if exc.errno == errno.EBADF:
+                        break
+                    if exc.errno in (errno.EMFILE, errno.ENFILE):
+                        time.sleep(0.05)
+                    continue
+                with self.lock:
+                    host, port = self.host, self.port
+                threading.Thread(target=self.forward, args=(client, host, port), daemon=True).start()
+
+    def forward(self, client, host, port):
+        try:
+            upstream = dial_validated_upstream(host, port)
+        except (OSError, ValueError):
+            client.close()
+            return
+
+        def pump(src, dst):
+            try:
+                while chunk := src.recv(32768):
+                    dst.sendall(chunk)
+                    with self.lock:
+                        if src is client:
+                            self.tx_bytes += len(chunk)
+                        else:
+                            self.rx_bytes += len(chunk)
+            except OSError:
+                # Wake the other pump even if it is blocked in recv().
+                for sock in (src, dst):
+                    with suppress(OSError):
+                        sock.shutdown(socket.SHUT_RDWR)
+            else:
+                with suppress(OSError):
+                    dst.shutdown(socket.SHUT_WR)
+
+        with client, upstream:
+            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            reply = threading.Thread(target=pump, args=(upstream, client), daemon=True)
+            reply.start()
+            pump(client, upstream)
+            reply.join()
+
+
+RELAY_LOCK = threading.Lock()
+RELAYS: dict[int, RelayEntry] = {}
+
+
+def ensure_relay(proxy_id, subscription_id, scheme, host, port, bind_ip):
+    with RELAY_LOCK:
+        entry = RELAYS.get(proxy_id)
+        if entry is not None:
+            with entry.lock:
+                entry.subscription_id = subscription_id
+                entry.scheme, entry.host, entry.port = scheme, host, port
+            return entry
+
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((bind_ip, int(os.environ.get("FS_RELAY_PORT", "18191"))))
+            listener.listen(128)
+            entry = RelayEntry(proxy_id, subscription_id, scheme, host, port, bind_ip, listener.getsockname()[1])
+            RELAYS[proxy_id] = entry
+            threading.Thread(target=entry.accept_clients, args=(listener,), daemon=True).start()
+        except Exception:
+            listener.close()
+            RELAYS.pop(proxy_id, None)
+            raise
+        return entry
 
 
 def systemctl(*args):
@@ -488,6 +670,16 @@ def collect_status():
     except (OSError, ValueError, KeyError, TypeError):
         pool = None
         version = conf_version
+    host_rx, host_tx = read_host_net_bytes()
+    with RELAY_LOCK:
+        entries = sorted(RELAYS.values(), key=lambda e: e.proxy_id)
+    proxy_traffic = []
+    for entry in entries:
+        with entry.lock:
+            proxy_traffic.append({
+                "proxy_id": entry.proxy_id, "subscription_id": entry.subscription_id,
+                "tx_bytes": entry.tx_bytes, "rx_bytes": entry.rx_bytes,
+            })
     return {
         "ok": True,
         "version": version,
@@ -500,6 +692,10 @@ def collect_status():
         "swap_total_mb": kb["SwapTotal"] // 1024,
         "swap_used_mb": max(0, (kb["SwapTotal"] - kb["SwapFree"]) // 1024),
         "pool": pool,
+        "host_rx_bytes": host_rx,
+        "host_tx_bytes": host_tx,
+        "meter_epoch": METER_EPOCH,
+        "proxy_traffic": proxy_traffic,
     }
 
 
@@ -542,6 +738,35 @@ class Handler(BaseHTTPRequestHandler):
             except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
                 return self.send_json(500, {"ok": False, "error": str(exc)})
             return self.send_json(200, status)
+        if path == "/relay":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 1 <= length <= 65536:
+                    raise ValueError("Content-Length must be between 1 and 65536")
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    raise ValueError("incomplete request body")
+                payload = json.loads(body)
+                if not isinstance(payload, dict):
+                    raise ValueError("expected a JSON object")
+                proxy_id = payload.get("proxy_id")
+                bind_ip = proxy_loopback_ip(proxy_id)
+                sub_id = payload.get("subscription_id")
+                if sub_id is not None and (not isinstance(sub_id, int) or isinstance(sub_id, bool) or sub_id <= 0):
+                    raise ValueError("subscription_id must be a positive integer or null")
+                scheme, host, port = parse_upstream_endpoint(payload.get("endpoint"))
+            except (ValueError, RecursionError) as exc:
+                return self.send_json(400, {"ok": False, "error": str(exc)})
+            try:
+                entry = ensure_relay(proxy_id, sub_id, scheme, host, port, bind_ip)
+            except (OSError, ValueError, OverflowError, RuntimeError) as exc:
+                return self.send_json(500, {"ok": False, "error": str(exc)})
+            with entry.lock:
+                tx, rx = entry.tx_bytes, entry.rx_bytes
+            return self.send_json(200, {
+                "ok": True, "local_url": f"{scheme}://{entry.bind_ip}:{entry.bind_port}",
+                "meter_epoch": METER_EPOCH, "tx_bytes": tx, "rx_bytes": rx,
+            })
         if not ACTION_LOCK.acquire(blocking=False):
             return self.send_json(409, {"ok": False, "error": "node action already in progress"})
         try:
@@ -580,6 +805,7 @@ After=network.target
 Type=simple
 User=root
 ExecStart=/usr/local/libexec/flaresolverr-go-ctl
+LimitNOFILE=65535
 Restart=always
 RestartSec=3
 [Install]
@@ -602,8 +828,8 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host 127.0.0.1;
         proxy_connect_timeout 5s;
-        proxy_send_timeout 200s;
-        proxy_read_timeout 200s;
+        proxy_send_timeout 650s;
+        proxy_read_timeout 650s;
         proxy_buffering off;
     }
 
