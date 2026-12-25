@@ -5,7 +5,7 @@ set -Eeuo pipefail
 FS_RELEASE="v0.11.1"
 DEFAULT_USER="niuniu"
 DEFAULT_PORT="52783"
-BRANCH="feature/flaresolverr-go"
+BRANCH="master"
 APP="flaresolverr-go"
 APP_USER="flaresolverr-go"
 APP_GROUP="flaresolverr-go"
@@ -22,6 +22,7 @@ WATCHDOG_SERVICE="/etc/systemd/system/flaresolverr-go-watchdog.service"
 WATCHDOG_TIMER="/etc/systemd/system/flaresolverr-go-watchdog.timer"
 CTL="/usr/local/libexec/flaresolverr-go-ctl"
 CTL_SERVICE="/etc/systemd/system/flaresolverr-go-ctl.service"
+CTL_PENDING="/run/flaresolverr-go-ctl.pending"
 NGINX_CONF="/etc/nginx/conf.d/flaresolverr-go.conf"
 INSTALLER="/usr/local/lib/flaresolverr-go/install_flaresolverr_go.sh"
 MANAGER="/usr/local/sbin/flaresolverr-go.sh"
@@ -256,6 +257,7 @@ PORT=8191
 HEADLESS=true
 EGRESS_GUARD=true
 ALLOW_LOCAL_PROXIES=true
+PROXY_URL=socks5://127.0.0.1:18190
 BROWSER_PATH=$BROWSER_BIN
 BROWSER_SANDBOX=false
 BROWSER_POOL_SIZE=$FS_TUNE_POOL
@@ -455,38 +457,10 @@ HEALTH_URL = os.environ.get("FS_INTERNAL_HEALTH_URL", "http://127.0.0.1:8191/hea
 METER_EPOCH = str(uuid.uuid4())
 ROUTES = {"/status": "GET", "/relay": "POST", "/restart": "POST", "/update": "POST"}
 ACTION_LOCK = threading.Lock()
-
-
-def read_host_net_bytes() -> tuple[int, int]:
-    dev = {}
-    with open(os.environ.get("FS_PROC_NET_DEV", "/proc/net/dev"), encoding="utf-8") as f:
-        for line in f:
-            if ":" in line:
-                iface, rest = line.split(":", 1)
-                cols = rest.split()
-                if len(cols) >= 9:
-                    dev[iface.strip()] = (int(cols[0]), int(cols[8]))
-
-    route_path = os.environ.get("FS_PROC_NET_ROUTE", "/proc/net/route")
-    best_iface = best_rank = None
-    if os.access(route_path, os.R_OK):
-        with open(route_path, encoding="utf-8") as f:
-            next(f, None)
-            for line in f:
-                cols = line.split()
-                if len(cols) >= 8 and cols[1] == "00000000" and cols[0] in dev:
-                    rank = ((int(cols[3], 16) & 0x2) == 0, int(cols[6]))
-                    if best_rank is None or rank < best_rank:
-                        best_iface, best_rank = cols[0], rank
-    if best_iface is not None:
-        return dev[best_iface]
-
-    rx = tx = 0
-    for iface, (received, sent) in dev.items():
-        if iface != "lo" and not iface.startswith(("docker", "veth", "br-", "virbr", "tun", "tap", "wg", "tailscale")):
-            rx += received
-            tx += sent
-    return rx, tx
+DIRECT_LOCK = threading.Lock()
+DIRECT_TX_BYTES = 0
+DIRECT_RX_BYTES = 0
+DIRECT_PORT = 0
 
 
 def proxy_loopback_ip(proxy_id: int) -> str:
@@ -510,6 +484,7 @@ def parse_upstream_endpoint(raw: str) -> tuple[str, str, int]:
 
 
 def dial_validated_upstream(host: str, port: int) -> socket.socket:
+    deadline = time.monotonic() + 12.0
     infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
     if not infos:
         raise OSError("upstream DNS resolution returned no addresses")
@@ -520,13 +495,28 @@ def dial_validated_upstream(host: str, port: int) -> socket.socket:
         if f"{effective_ip}:{port}" != test_allow and not effective_ip.is_global:
             raise PermissionError(f"non-global upstream address blocked: {sockaddr[0]}")
 
-    for family, socktype, proto, _, sockaddr in infos:
+    infos.sort(key=lambda info: info[0] != socket.AF_INET)
+    candidates = infos[:4]
+    last_error = None
+    for idx, (family, socktype, proto, _, sockaddr) in enumerate(candidates):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise last_error or TimeoutError("upstream dial timed out")
+        attempts_left = len(candidates) - idx
+        timeout = min(remaining, max(2.5, remaining / attempts_left))
         sock = None
         try:
             sock = socket.socket(family, socktype, proto)
-            sock.settimeout(10.0)
+            sock.settimeout(timeout)
             sock.connect(sockaddr)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            if hasattr(socket, "TCP_KEEPIDLE"):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
+            if hasattr(socket, "TCP_KEEPINTVL"):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 15)
+            if hasattr(socket, "TCP_KEEPCNT"):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 4)
             sock.settimeout(None)
             return sock
         except OSError as exc:
@@ -534,6 +524,65 @@ def dial_validated_upstream(host: str, port: int) -> socket.socket:
                 sock.close()
             last_error = exc
     raise last_error
+
+
+def incoming_clients(listener):
+    with listener:
+        while True:
+            try:
+                client, _ = listener.accept()
+            except OSError as exc:
+                if exc.errno == errno.EBADF:
+                    return
+                if exc.errno in (errno.EMFILE, errno.ENFILE):
+                    time.sleep(0.05)
+                continue
+            yield client
+
+
+def pump_streams(client, upstream, relay=None):
+    lock = DIRECT_LOCK if relay is None else relay.lock
+
+    def pump(src, dst):
+        global DIRECT_TX_BYTES, DIRECT_RX_BYTES
+        try:
+            while chunk := src.recv(32768):
+                dst.sendall(chunk)
+                with lock:
+                    if relay is None:
+                        if src is client:
+                            DIRECT_TX_BYTES += len(chunk)
+                        else:
+                            DIRECT_RX_BYTES += len(chunk)
+                    elif src is client:
+                        relay.tx_bytes += len(chunk)
+                    else:
+                        relay.rx_bytes += len(chunk)
+        except OSError:
+            # Wake the other pump even if it is blocked in recv().
+            for sock in (src, dst):
+                with suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+        else:
+            with suppress(OSError):
+                dst.shutdown(socket.SHUT_WR)
+
+    client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    reply = threading.Thread(target=pump, args=(upstream, client), daemon=True)
+    try:
+        reply.start()
+    except RuntimeError:
+        for sock in (client, upstream):
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        return
+    pump(client, upstream)
+    reply.join(30)
+    if reply.is_alive():
+        for sock in (client, upstream):
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        reply.join()
 
 
 @dataclass
@@ -550,19 +599,14 @@ class RelayEntry:
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def accept_clients(self, listener):
-        with listener:
-            while True:
-                try:
-                    client, _ = listener.accept()
-                except OSError as exc:
-                    if exc.errno == errno.EBADF:
-                        break
-                    if exc.errno in (errno.EMFILE, errno.ENFILE):
-                        time.sleep(0.05)
-                    continue
-                with self.lock:
-                    host, port = self.host, self.port
+        for client in incoming_clients(listener):
+            with self.lock:
+                host, port = self.host, self.port
+            try:
                 threading.Thread(target=self.forward, args=(client, host, port), daemon=True).start()
+            except RuntimeError:
+                client.close()
+                time.sleep(0.05)
 
     def forward(self, client, host, port):
         try:
@@ -571,30 +615,8 @@ class RelayEntry:
             client.close()
             return
 
-        def pump(src, dst):
-            try:
-                while chunk := src.recv(32768):
-                    dst.sendall(chunk)
-                    with self.lock:
-                        if src is client:
-                            self.tx_bytes += len(chunk)
-                        else:
-                            self.rx_bytes += len(chunk)
-            except OSError:
-                # Wake the other pump even if it is blocked in recv().
-                for sock in (src, dst):
-                    with suppress(OSError):
-                        sock.shutdown(socket.SHUT_RDWR)
-            else:
-                with suppress(OSError):
-                    dst.shutdown(socket.SHUT_WR)
-
         with client, upstream:
-            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            reply = threading.Thread(target=pump, args=(upstream, client), daemon=True)
-            reply.start()
-            pump(client, upstream)
-            reply.join()
+            pump_streams(client, upstream, self)
 
 
 RELAY_LOCK = threading.Lock()
@@ -623,6 +645,77 @@ def ensure_relay(proxy_id, subscription_id, scheme, host, port, bind_ip):
             RELAYS.pop(proxy_id, None)
             raise
         return entry
+
+
+def recv_exact(sock, n):
+    data = bytearray()
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise EOFError
+        data.extend(chunk)
+    return bytes(data)
+
+
+def handle_direct(client):
+    def reply(code):
+        client.sendall(bytes((5, code, 0, 1)) + b"\0" * 6)
+
+    with client:
+        client.settimeout(5.0)
+        try:
+            ver, nmethods = recv_exact(client, 2)
+            if ver != 5 or nmethods == 0:
+                return
+            methods = recv_exact(client, nmethods)
+            if 0x00 not in methods:
+                client.sendall(b"\x05\xff")
+                return
+            client.sendall(b"\x05\x00")
+
+            ver, cmd, _rsv, atyp = recv_exact(client, 4)
+            if ver != 5:
+                return
+            if cmd != 0x01:
+                return reply(0x07)
+            if atyp == 0x01:
+                host = socket.inet_ntop(socket.AF_INET, recv_exact(client, 4))
+            elif atyp == 0x03:
+                dlen = recv_exact(client, 1)[0]
+                if dlen == 0:
+                    return
+                host = recv_exact(client, dlen).decode("ascii")
+            elif atyp == 0x04:
+                host = socket.inet_ntop(socket.AF_INET6, recv_exact(client, 16))
+            else:
+                return reply(0x08)
+            port = int.from_bytes(recv_exact(client, 2), "big")
+            if port == 0:
+                return reply(0x01)
+
+            try:
+                upstream = dial_validated_upstream(host, port)
+            except PermissionError:
+                return reply(0x02)
+            except socket.gaierror:
+                return reply(0x04)
+            except (OSError, ValueError):
+                return reply(0x05)
+            with upstream:
+                reply(0x00)
+                client.settimeout(None)
+                pump_streams(client, upstream)
+        except (EOFError, UnicodeDecodeError, OSError):
+            return
+
+
+def accept_direct_clients(listener):
+    for client in incoming_clients(listener):
+        try:
+            threading.Thread(target=handle_direct, args=(client,), daemon=True).start()
+        except RuntimeError:
+            client.close()
+            time.sleep(0.05)
 
 
 def systemctl(*args):
@@ -670,7 +763,6 @@ def collect_status():
     except (OSError, ValueError, KeyError, TypeError):
         pool = None
         version = conf_version
-    host_rx, host_tx = read_host_net_bytes()
     with RELAY_LOCK:
         entries = sorted(RELAYS.values(), key=lambda e: e.proxy_id)
     proxy_traffic = []
@@ -680,7 +772,7 @@ def collect_status():
                 "proxy_id": entry.proxy_id, "subscription_id": entry.subscription_id,
                 "tx_bytes": entry.tx_bytes, "rx_bytes": entry.rx_bytes,
             })
-    return {
+    status = {
         "ok": True,
         "version": version,
         "service_state": service_state,
@@ -692,11 +784,17 @@ def collect_status():
         "swap_total_mb": kb["SwapTotal"] // 1024,
         "swap_used_mb": max(0, (kb["SwapTotal"] - kb["SwapFree"]) // 1024),
         "pool": pool,
-        "host_rx_bytes": host_rx,
-        "host_tx_bytes": host_tx,
         "meter_epoch": METER_EPOCH,
         "proxy_traffic": proxy_traffic,
     }
+    env_path = os.environ.get("FS_ENV_FILE", "/etc/flaresolverr-go/flaresolverr.env")
+    if os.access(env_path, os.R_OK):
+        with open(env_path, encoding="utf-8") as f:
+            if any(line.strip() == f"PROXY_URL=socks5://127.0.0.1:{DIRECT_PORT}" for line in f):
+                with DIRECT_LOCK:
+                    status["direct_tx_bytes"] = DIRECT_TX_BYTES
+                    status["direct_rx_bytes"] = DIRECT_RX_BYTES
+    return status
 
 
 def restart_service():
@@ -714,7 +812,14 @@ def restart_service():
         except (OSError, ValueError):
             pass
         time.sleep(0.5)
-    raise RuntimeError("flaresolverr-go did not become healthy after restart")
+    tail = ""
+    with suppress(OSError, subprocess.SubprocessError):
+        tail = subprocess.run(
+            ["journalctl", "-u", "flaresolverr-go", "-n", "20", "--no-pager", "-o", "cat"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+    msg = "flaresolverr-go did not become healthy after restart"
+    raise RuntimeError(f"{msg}: {tail}" if tail else msg)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -793,7 +898,20 @@ class Handler(BaseHTTPRequestHandler):
         super().log_message(fmt, *args)
 
 
-ThreadingHTTPServer(("127.0.0.1", int(os.environ.get("FS_CTL_PORT", "8192"))), Handler).serve_forever()
+if __name__ == "__main__":
+    direct_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    direct_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    direct_listener.bind(("127.0.0.1", int(os.environ.get("FS_DIRECT_PORT", "18190"))))
+    direct_listener.listen(128)
+    DIRECT_PORT = direct_listener.getsockname()[1]
+    http_server = ThreadingHTTPServer(("127.0.0.1", int(os.environ.get("FS_CTL_PORT", "8192"))), Handler)
+    threading.Thread(target=accept_direct_clients, args=(direct_listener,), daemon=True).start()
+    if notify_sock := os.environ.get("NOTIFY_SOCKET"):
+        if notify_sock.startswith("@"):
+            notify_sock = "\0" + notify_sock[1:]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifier:
+            notifier.sendto(b"READY=1", notify_sock)
+    http_server.serve_forever()
 EOF
 chmod 0755 "$CTL"
 
@@ -801,8 +919,9 @@ cat > "$CTL_SERVICE" <<'EOF'
 [Unit]
 Description=FlareSolverr-Go local control daemon
 After=network.target
+Before=flaresolverr-go.service
 [Service]
-Type=simple
+Type=notify
 User=root
 ExecStart=/usr/local/libexec/flaresolverr-go-ctl
 LimitNOFILE=65535
@@ -855,9 +974,12 @@ EOF
 nginx -t
 systemctl daemon-reload
 systemctl enable --now nginx
-systemctl enable --now "$APP"
+rm -f "$CTL_PENDING"
+systemctl enable flaresolverr-go-ctl.service
+systemctl restart flaresolverr-go-ctl.service
+systemctl enable "$APP"
+systemctl restart "$APP"
 systemctl enable --now flaresolverr-go-watchdog.timer
-systemctl enable --now flaresolverr-go-ctl.service
 systemctl reload nginx
 
 install -d -m 0755 "$(dirname "$INSTALLER")"

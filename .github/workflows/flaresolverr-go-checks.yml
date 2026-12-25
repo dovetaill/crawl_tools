@@ -9,7 +9,7 @@ on:
       - ".github/workflows/flaresolverr-go-checks.yml"
   push:
     branches:
-      - "feature/flaresolverr-go"
+      - "master"
 
 permissions:
   contents: read

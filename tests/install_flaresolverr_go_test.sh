@@ -10,6 +10,7 @@ grep -q '49152-65535' <<<"$INSTALL_HELP"
 grep -Fqx 'HEADLESS=true' "$ROOT/install_flaresolverr_go.sh"
 grep -Fqx 'EGRESS_GUARD=true' "$ROOT/install_flaresolverr_go.sh"
 grep -Fqx 'ALLOW_LOCAL_PROXIES=true' "$ROOT/install_flaresolverr_go.sh"
+grep -Fqx 'PROXY_URL=socks5://127.0.0.1:18190' "$ROOT/install_flaresolverr_go.sh"
 grep -Fqx 'BROWSER_POOL_SIZE=$FS_TUNE_POOL' "$ROOT/install_flaresolverr_go.sh"
 grep -Fqx 'MAX_MEMORY_MB=$FS_TUNE_MAXMEM_MB' "$ROOT/install_flaresolverr_go.sh"
 grep -Fqx 'MAX_TIMEOUT=90s' "$ROOT/install_flaresolverr_go.sh"
@@ -105,7 +106,10 @@ for var in WATCHDOG WATCHDOG_SERVICE WATCHDOG_TIMER CTL CTL_SERVICE; do
   [[ -n "$body" && "$body" == "$(heredoc "$ROOT/manage_flaresolverr_go.sh" "$var")" ]]
 done
 for f in install_flaresolverr_go.sh manage_flaresolverr_go.sh; do
-  grep -Fqx 'LimitNOFILE=65535' <<<"$(heredoc "$ROOT/$f" CTL_SERVICE)"
+  ctl_service="$(heredoc "$ROOT/$f" CTL_SERVICE)"
+  grep -Fqx 'Before=flaresolverr-go.service' <<<"$ctl_service"
+  grep -Fqx 'Type=notify' <<<"$ctl_service"
+  grep -Fqx 'LimitNOFILE=65535' <<<"$ctl_service"
   node="$(sed -n '/^    location \/_node\/ {/,/^    }/p' "$ROOT/$f")"
   grep -Fq 'proxy_pass http://127.0.0.1:8192/;' <<<"$node"
   grep -Fq 'proxy_send_timeout 650s;' <<<"$node"
@@ -208,7 +212,7 @@ echo "${0##*/} $*" >> "$STUB_LOG"
 EOF
   done
   touch "$T/chromium" "$T/chrome"
-  chmod 0755 "$T/MANAGER" "$T/bin/id" "$T/bin/nginx" "$T/bin/systemd-run" "$T/chromium" "$T/chrome"
+  chmod 0755 "$T/MANAGER" "$T/bin/id" "$T/bin/nginx" "$T/bin/systemd-run" "$T/bin/ss" "$T/chromium" "$T/chrome"
   echo 'MemTotal: 3996672 kB' > "$FS_PROC_MEMINFO"
   printf 'FS_USER=niuniu\nFS_PORT=52783\nFS_VERSION=v0.10.0\n' > "$T/CONFIG"
   cat > "$T/ENVFILE" <<'EOF'
@@ -243,7 +247,10 @@ EOF
   grep -Fqx 'TasksMax=1536' <<<"$service"
   grep -Fqx 'MemoryMax=3500M' <<<"$service"
   ! grep -Eq '^(CPUQuota|MemoryHigh)=' "$T/UNIT" || exit 1
-  diff -u - "$STUB_LOG" <<'EOF'
+  [[ -e "$T/CTL_PENDING" ]]
+  ! grep -q '^PROXY_URL=' "$T/ENVFILE" || exit 1
+  deferred="systemd-run --quiet --collect --on-active=45s --timer-property=AccuracySec=1s /bin/sh -c systemctl restart flaresolverr-go-ctl.service && rm -f \"\$1\" && exec \"\$2\" apply-tuning _ $T/CTL_PENDING $T/MANAGER"
+  diff -u - "$STUB_LOG" <<EOF
 systemctl daemon-reload
 systemctl enable --now flaresolverr-go-watchdog.timer
 systemctl is-active --quiet flaresolverr-go-ctl.service
@@ -252,8 +259,24 @@ nginx -t
 systemctl reload nginx
 systemctl restart flaresolverr-go
 curl -fsS --max-time 4 http://127.0.0.1:8191/health
-systemd-run --quiet --collect --on-active=15s systemctl restart flaresolverr-go-ctl.service
+$deferred
 EOF
+
+  # The files now match, but the old daemon is still serving the update.
+  : > "$STUB_LOG"
+  "$T/MANAGER" apply-tuning
+  [[ -e "$T/CTL_PENDING" ]]
+  ! grep -q '^PROXY_URL=' "$T/ENVFILE" || exit 1
+  ! grep -Eq '^systemctl (start|restart) ' "$STUB_LOG" || exit 1
+  grep -Fqx "$deferred" "$STUB_LOG"
+
+  # The timer clears the marker only after the new daemon reports ready.
+  rm -f "$T/CTL_PENDING"
+  : > "$STUB_LOG"
+  "$T/MANAGER" apply-tuning
+  [[ ! -e "$T/CTL_PENDING" ]]
+  grep -Fqx 'PROXY_URL=socks5://127.0.0.1:18190' "$T/ENVFILE"
+  [[ "$(grep -E '^(systemctl (start|restart) |systemd-run )' "$STUB_LOG")" == 'systemctl restart flaresolverr-go' ]]
 
   # A legacy /_node/ location is upgraded once, without restarting healthy services.
   tuned_nginx="$(<"$T/NGINX_CONF")"
@@ -309,10 +332,20 @@ EOF
 systemctl restart flaresolverr-go
 curl -fsS --max-time 4 http://127.0.0.1:8191/health' ]]
 
+  # Preserve an existing proxy while pending. An inactive daemon starts immediately.
+  sed -i 's|^PROXY_URL=.*|PROXY_URL=http://proxy.test:8080|' "$T/ENVFILE"
+  echo 'old control daemon' > "$T/CTL"
+  : > "$STUB_LOG"
+  "$T/MANAGER" apply-tuning
+  [[ -e "$T/CTL_PENDING" && "$(grep '^PROXY_URL=' "$T/ENVFILE")" == 'PROXY_URL=http://proxy.test:8080' ]]
+  grep -Fqx "$deferred" "$STUB_LOG"
+  ! grep -Eq '^systemctl (start|restart) ' "$STUB_LOG" || exit 1
+
   sed -i 's|^BROWSER_PATH=.*|BROWSER_PATH=/usr/bin/google-chrome-stable|' "$T/ENVFILE"
   : > "$STUB_LOG"
   STUB_ACTIVE_RC=3 "$T/MANAGER" apply-tuning
   grep -Fqx "BROWSER_PATH=$T/chrome" "$T/ENVFILE"
+  [[ ! -e "$T/CTL_PENDING" && "$(grep '^PROXY_URL=' "$T/ENVFILE")" == 'PROXY_URL=socks5://127.0.0.1:18190' ]]
   grep -Fqx 'systemctl start flaresolverr-go-ctl.service' "$STUB_LOG"
   ! grep -Eq '^(systemctl restart flaresolverr-go-ctl|systemd-run )' "$STUB_LOG" || exit 1
 )
@@ -360,39 +393,48 @@ upstream = socket.socket()
 upstream.bind(("127.0.0.1", int(sys.argv[2])))
 upstream.listen()
 threading.Thread(target=serve_upstream, daemon=True).start()
+with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+    notify.bind(sys.argv[3])
+    notify.settimeout(5)
+    assert notify.recv(128) == b"READY=1"
 HTTPServer(("127.0.0.1", int(sys.argv[1])), Health).serve_forever()
 EOF
 printf 'MemTotal:        2097152 kB\nMemFree:          262144 kB\nMemAvailable:    1048576 kB\nSwapTotal:       1048576 kB\nSwapFree:         524288 kB\n' > "$T/meminfo"
 echo '0.42 0.30 0.20 1/123 4567' > "$T/loadavg"
-cat > "$T/net_dev" <<'EOF'
-Inter-|   Receive                                                |  Transmit
- face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
-    lo: 999999999999 0 0 0 0 0 0 0 999999999999 0 0 0 0 0 0 0
-docker0: 888888888888 0 0 0 0 0 0 0 888888888888 0 0 0 0 0 0 0
-  eth0: 123456789 0 0 0 0 0 0 0 987654321 0 0 0 0 0 0 0
-  eth1: 1000 0 0 0 0 0 0 0 2000 0 0 0 0 0 0 0
-EOF
-cat > "$T/net_route" <<'EOF'
-Iface Destination Gateway  Flags RefCnt Use Metric Mask
-eth1  00000000    00000000 0001  0      0   1      00000000
-eth0  00000000    0100000A 0003  0      0   50     00000000
-eth1  00000000    0100010A 0003  0      0   100    00000000
-EOF
 printf 'FS_USER=niuniu\nFS_PORT=52783\nFS_VERSION=v0.10.0\n' > "$T/node.conf"
 : > "$T/ctl-calls"
-read -r CTL_PORT HEALTH_PORT UPSTREAM_PORT < <(python3 -c '
+read -r CTL_PORT HEALTH_PORT UPSTREAM_PORT DIRECT_PORT < <(python3 -c '
 import socket
-sockets = [socket.socket() for _ in range(3)]
+sockets = [socket.socket() for _ in range(4)]
 for s in sockets:
     s.bind(("127.0.0.1", 0))
 print(*(s.getsockname()[1] for s in sockets))')
-python3 "$T/health.py" "$HEALTH_PORT" "$UPSTREAM_PORT" &
+echo "PROXY_URL=socks5://127.0.0.1:$CTL_PORT" > "$T/flaresolverr.env"
+python3 "$T/health.py" "$HEALTH_PORT" "$UPSTREAM_PORT" "$T/notify.sock" &
 HEALTH_PID=$!
+for _ in $(seq 1 50); do [[ -S "$T/notify.sock" ]] && break; sleep 0.1; done
 FS_CTL_PORT="$CTL_PORT" FS_PROC_MEMINFO="$T/meminfo" FS_PROC_LOADAVG="$T/loadavg" FS_NODE_CONF="$T/node.conf" \
-  FS_PROC_NET_DEV="$T/net_dev" FS_PROC_NET_ROUTE="$T/net_route" FS_RELAY_PORT=0 FS_TEST_UPSTREAM="127.0.0.1:$UPSTREAM_PORT" \
+  FS_DIRECT_PORT="$DIRECT_PORT" FS_ENV_FILE="$T/flaresolverr.env" NOTIFY_SOCKET="$T/notify.sock" \
+  FS_RELAY_PORT=0 FS_TEST_UPSTREAM="127.0.0.1:$UPSTREAM_PORT" \
   FS_INTERNAL_HEALTH_URL="http://127.0.0.1:$HEALTH_PORT/health" FS_WATCHDOG_STATE="$T/ctl-state" \
   FS_MANAGER_BIN="$T/manager" FS_HEALTH_WAIT_SECS=5 STUB_LOG="$T/ctl-calls" PATH="$T/ctlbin:$PATH" \
-  "$T/ctl" 2>"$T/ctl-stderr" &
+  python3 - "$T/ctl" 2>"$T/ctl-stderr" <<'PY' &
+import runpy, socket, sys
+
+# Give localhost a deterministic IPv4 answer, and test a forbidden fifth answer separately.
+resolve = socket.getaddrinfo
+def getaddrinfo(host, port, *args):
+    if host == "localhost":
+        return resolve("127.0.0.1", port, *args)
+    if host == "mixed.test":
+        return resolve("127.0.0.1", port, *args) * 4 + resolve("::1", port, *args)
+    if host == "missing.test":
+        raise socket.gaierror(socket.EAI_NONAME, "no such host")
+    return resolve(host, port, *args)
+
+socket.getaddrinfo = getaddrinfo
+runpy.run_path(sys.argv[1], run_name="__main__")
+PY
 CTL_PID=$!
 trap 'set +e; kill "$CTL_PID" "$HEALTH_PID" 2>/dev/null; wait "$CTL_PID" "$HEALTH_PID" 2>/dev/null; rm -rf "$T"' EXIT
 wait_http(){ for _ in $(seq 1 50); do curl -s -o /dev/null "$1" && return 0; sleep 0.1; done; return 1; }
@@ -401,22 +443,30 @@ wait_http "http://127.0.0.1:$CTL_PORT/status"
 ctl_req(){ curl -sS -X "$1" -o "$T/body" -w '%{http_code}' "http://127.0.0.1:$CTL_PORT$2" "${@:3}"; }
 
 [[ "$(ctl_req GET /status)" == 200 ]]
-python3 - "$T/body" "$CTL_PORT" "$UPSTREAM_PORT" "$HEALTH_PORT" <<'PY'
-import http.client, json, socket, sys, uuid
+python3 - "$T" "$CTL_PORT" "$UPSTREAM_PORT" "$HEALTH_PORT" "$DIRECT_PORT" <<'PY'
+import errno, http.client, json, os, socket, subprocess, sys, uuid
+from pathlib import Path
 from urllib.parse import urlsplit
 
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+root = Path(sys.argv[1])
+ctl_port, upstream_port, health_port, direct_port = map(int, sys.argv[2:])
+for http_bind, direct_bind in ((0, direct_port), (ctl_port, 0)):
+    env = dict(os.environ, FS_CTL_PORT=str(http_bind), FS_DIRECT_PORT=str(direct_bind), NOTIFY_SOCKET="")
+    failed = subprocess.run([root / "ctl"], env=env, capture_output=True, text=True, timeout=5)
+    assert failed.returncode != 0 and f"[Errno {errno.EADDRINUSE}]" in failed.stderr, failed
+
+d = json.loads((root / "body").read_text(encoding="utf-8"))
 uptime = d.pop("uptime_secs")
 assert isinstance(uptime, int) and uptime > 0, uptime
 epoch = d.pop("meter_epoch")
 assert uuid.UUID(epoch).version == 4, epoch
 assert d == {"ok": True, "version": "v0.11.1", "service_state": "active", "watchdog_state": "active",
              "load_1m": 0.42, "mem_total_mb": 2048, "mem_avail_mb": 1024, "swap_total_mb": 1024, "swap_used_mb": 512,
-             "host_rx_bytes": 123456789, "host_tx_bytes": 987654321, "proxy_traffic": [],
+             "proxy_traffic": [],
              "pool": {"size": 1, "available": 1, "acquired": 3, "released": 3, "recycled": 0, "errors": 0}}, d
 
 def ctl(path, body=None, expected=200):
-    conn = http.client.HTTPConnection("127.0.0.1", int(sys.argv[2]), timeout=5)
+    conn = http.client.HTTPConnection("127.0.0.1", ctl_port, timeout=5)
     if isinstance(body, dict):
         body = json.dumps(body)
     conn.request("GET" if body is None else "POST", path, body)
@@ -430,7 +480,16 @@ def ctl(path, body=None, expected=200):
         assert data["ok"] is False and data["error"], data
     return data
 
-proxy = {"proxy_id": 42, "subscription_id": 7, "endpoint": f"http://127.0.0.1:{sys.argv[3]}"}
+def check_meters(tx, rx, traffic):
+    status = ctl("/status")
+    assert (status["direct_tx_bytes"], status["direct_rx_bytes"]) == (tx, rx), status
+    assert status["proxy_traffic"] == traffic, status
+
+envfile = root / "flaresolverr.env"
+envfile.write_text(f"PROXY_URL=socks5://127.0.0.1:{direct_port}\n", encoding="utf-8")
+check_meters(0, 0, [])
+
+proxy = {"proxy_id": 42, "subscription_id": 7, "endpoint": f"http://127.0.0.1:{upstream_port}"}
 for invalid in (b"", b"{", b"[]", dict(proxy, proxy_id=0), dict(proxy, proxy_id=True),
                 dict(proxy, subscription_id=False), dict(proxy, endpoint="http://user:pass@host:80"),
                 dict(proxy, endpoint="https://host:443")):
@@ -450,9 +509,49 @@ with socket.create_connection((local.hostname, local.port), timeout=5) as sock:
 counts = {"tx_bytes": len(request), "rx_bytes": len(reply)}
 assert ctl("/relay", proxy) == {**first, **counts}
 traffic = [{"proxy_id": 42, "subscription_id": 7, **counts}]
-assert ctl("/status")["proxy_traffic"] == traffic
+check_meters(0, 0, traffic)
 
-blocked = ctl("/relay", {"proxy_id": 43, "endpoint": f"http://127.0.0.1:{sys.argv[4]}"})
+direct = ("127.0.0.1", direct_port)
+with socket.create_connection(direct, timeout=5) as sock, sock.makefile("rb") as stream:
+    sock.sendall(b"\x05\x01\x02")
+    assert stream.read() == b"\x05\xff"
+
+def socks5(request, code, payload=b""):
+    with socket.create_connection(direct, timeout=5) as sock, sock.makefile("rb") as stream:
+        sock.sendall(b"\x05\x02\x02\x00")
+        assert stream.read(2) == b"\x05\x00"
+        sock.sendall(request)
+        reply = stream.read(10)
+        assert reply == bytes([5, code, 0, 1, 0, 0, 0, 0, 0, 0]), reply
+        if code:
+            assert stream.read() == b""
+            return
+        sock.sendall(payload)
+        sock.shutdown(socket.SHUT_WR)
+        assert stream.read() == b"reply:" + payload
+
+ipv4 = b"\x05\x01\x00\x01" + socket.inet_pton(socket.AF_INET, "127.0.0.1")
+ipv6 = b"\x05\x01\x00\x04" + socket.inet_pton(socket.AF_INET6, "::1")
+domain = b"\x05\x01\x00\x03"
+port = upstream_port.to_bytes(2, "big")
+socks5(b"\x05\x02\x00\x01", 0x07)
+socks5(b"\x05\x01\x00\x09", 0x08)
+socks5(ipv4 + b"\x00\x00", 0x01)
+socks5(ipv4 + health_port.to_bytes(2, "big"), 0x02)
+socks5(ipv6 + port, 0x02)
+socks5(domain + b"\x0amixed.test" + port, 0x02)
+socks5(domain + b"\x0cmissing.test" + port, 0x04)
+check_meters(0, 0, traffic)
+
+tx = rx = 0
+for target, payload in ((ipv4, b"direct\x00" * 6000), (domain + b"\x09localhost", b"via domain")):
+    socks5(target + port, 0x00, payload)
+    tx += len(payload)
+    rx += len(b"reply:" + payload)
+    check_meters(tx, rx, traffic)
+assert ctl("/relay", proxy) == {**first, **counts}
+
+blocked = ctl("/relay", {"proxy_id": 43, "endpoint": f"http://127.0.0.1:{health_port}"})
 local = urlsplit(blocked["local_url"])
 assert local.hostname == "127.1.1.44", blocked
 with socket.create_connection((local.hostname, local.port), timeout=5) as sock:
@@ -464,7 +563,10 @@ with socket.create_connection((local.hostname, local.port), timeout=5) as sock:
         received = b""
     assert received == b"", received
 traffic.append({"proxy_id": 43, "subscription_id": None, "tx_bytes": 0, "rx_bytes": 0})
-assert ctl("/status")["proxy_traffic"] == traffic
+check_meters(tx, rx, traffic)
+envfile.write_text(f"#PROXY_URL=socks5://127.0.0.1:{direct_port}\n", encoding="utf-8")
+status = ctl("/status")
+assert "direct_tx_bytes" not in status and "direct_rx_bytes" not in status, status
 PY
 [[ "$(ctl_req GET /relay)" == 405 ]]
 [[ "$(ctl_req POST /relay)" == 400 ]]
@@ -490,13 +592,10 @@ for _ in $(seq 1 100); do grep -q '^systemctl restart' "$T/ctl-calls" && break; 
 grep -Fq '"node action already in progress"' "$T/body"
 wait "$FIRST_PID"
 [[ "$(<"$T/code1")" == 200 ]]
-# Without a default route, only the two physical interfaces contribute.
-: > "$T/net_route"
 [[ "$(ctl_req GET /status)" == 200 ]]
 python3 - "$T/body" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert (d["host_rx_bytes"], d["host_tx_bytes"]) == (123457789, 987656321), d
 assert [e["proxy_id"] for e in d["proxy_traffic"]] == [1, 42, 43], d
 PY
 echo "FlareSolverr-Go installer and manager checks passed."

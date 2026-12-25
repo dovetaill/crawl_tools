@@ -468,10 +468,10 @@ docker network rm aio-proxy-net 2>/dev/null || true
 
 ### 13.3 一键安装
 
-当前功能分支尚未合并时，使用以下地址：
+一键下载并运行原生安装器：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dovetaill/crawl_tools/feature/flaresolverr-go/install_flaresolverr_go.sh -o /tmp/install_flaresolverr_go.sh
+curl -fsSL https://raw.githubusercontent.com/dovetaill/crawl_tools/master/install_flaresolverr_go.sh -o /tmp/install_flaresolverr_go.sh
 sudo bash /tmp/install_flaresolverr_go.sh niuniu 52783
 ```
 
