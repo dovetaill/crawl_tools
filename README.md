@@ -557,10 +557,11 @@ sudo ss -lntp | grep -E '8191|52783'
 
 ### 13.7 发布版本
 
-安装、更新与重装都使用同一个发布版本：`install_flaresolverr_go.sh` 中的 `FS_RELEASE` 与 SHA256（`manage_flaresolverr_go.sh` 保持一致，由测试校验），二进制来自本仓库的 GitHub Release `flaresolverr-go-<版本>`。当前为 `v0.11.1-p1`，即上游 `v0.11.1` 加 `patches/flaresolverr-go/v0.11.1-p1.patch`，默认请求的行为与响应字段与原版一致：
+安装、更新与重装都使用同一个发布版本：`install_flaresolverr_go.sh` 中的 `FS_RELEASE` 与 SHA256（`manage_flaresolverr_go.sh` 保持一致，由测试校验），二进制来自本仓库的 GitHub Release `flaresolverr-go-<版本>`。当前为 `v0.11.1-p2`，即上游 `v0.11.1` 加 `patches/flaresolverr-go/v0.11.1-p2.patch`，默认请求的行为与响应字段与原版一致：
 
 - `waitInSeconds`：等待结束后重新读取页面，HTML、状态码、响应头与 Cookie 保持同一时刻（原版只刷新 Cookie）。
 - `waitForSelector` / `waitForSelectorTimeout`（可选参数，毫秒，默认 10000）：等到 CSS 选择器命中后再读取页面并执行 `executeJs`，期间跟随页面自身的跳转；超时仍返回当前页面，并以 `solution.waitForSelectorMatched=false` 标明。
+- 两阶段过盾后返回页面真实的 HTTP 状态（原版固定为 200）；状态码为 4xx/5xx 时，`message` 与日志写明未获得访问，不再显示 “Challenge solved successfully”。响应仍为 `status: ok` 并附带页面内容，由调用方判断。
 - 会话所在浏览器崩溃后，自动清除失效会话并释放 `MAX_SESSIONS` 名额，客户端可用同一 ID 重新创建。
 
 会话会额外启动一个浏览器进程（实测约多占 190MB），`1G` 内存节点不建议使用 `sessions.create`。
