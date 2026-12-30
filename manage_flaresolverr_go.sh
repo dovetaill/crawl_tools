@@ -81,17 +81,12 @@ get_public_ip(){
 urlencode_stdin(){
   python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read(), safe=""))'
 }
-netrc_quote(){
-  local value="$1"
-  value="${value//\\/\\\\}"
-  value="${value//\\"/\\\\\\"}"
-  printf '"%s"' "$value"
-}
-make_netrc(){
-  local file="$1" user="$2" pass="$3"
+make_curl_auth(){ # FILE USER PASSWORD: curl config; unlike a quoted netrc, it also works with curl < 7.84 (Ubuntu 22.04)
+  local file="$1" auth="$2:$3"
+  auth="${auth//\\/\\\\}"
+  auth="${auth//\"/\\\"}"
   umask 077
-  printf 'machine 127.0.0.1 login %s password %s\n' \
-    "$(netrc_quote "$user")" "$(netrc_quote "$pass")" > "$file"
+  printf 'user = "%s"\n' "$auth" > "$file"
   chmod 0600 "$file"
 }
 read_password(){
@@ -154,21 +149,21 @@ wait_internal_health(){
   return 1
 }
 health_checks(){
-  local netrc="$1" unauth auth
+  local auth_file="$1" unauth auth
   unauth="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "http://127.0.0.1:$FS_PORT/health" || true)"
   [[ "$unauth" == "401" ]] || die "Unauthenticated health check expected 401, got ${unauth:-no response}."
-  auth="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --netrc-file "$netrc" "http://127.0.0.1:$FS_PORT/health" || true)"
+  auth="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --config "$auth_file" "http://127.0.0.1:$FS_PORT/health" || true)"
   [[ "$auth" == "200" ]] || die "Authenticated health check expected 200, got ${auth:-no response}."
   echo "Health checks passed: unauthenticated=401, authenticated=200."
 }
 api_test(){
-  local target="$1" timeout_ms="$2" netrc="$3" response payload elapsed rc
+  local target="$1" timeout_ms="$2" auth_file="$3" response payload elapsed rc
   [[ "$timeout_ms" =~ ^[0-9]+$ ]] && (( timeout_ms >= 1000 && timeout_ms <= 300000 )) || die "maxTimeout must be 1000-300000 milliseconds."
   response="$(mktemp)"
   payload="$(python3 -c 'import json,sys; print(json.dumps({"cmd":"request.get","url":sys.argv[1],"maxTimeout":int(sys.argv[2])}))' "$target" "$timeout_ms")"
   log "Requesting $target (maxTimeout=${timeout_ms}ms)..."
   if ! elapsed="$(curl -sS --connect-timeout 10 --max-time "$((timeout_ms/1000+90))" \
-      --netrc-file "$netrc" -H 'Content-Type: application/json' \
+      --config "$auth_file" -H 'Content-Type: application/json' \
       -d "$payload" -o "$response" -w '%{time_total}' \
       "http://127.0.0.1:$FS_PORT/v1")"; then
     rm -f "$response"
@@ -304,22 +299,22 @@ EOF
   test)
     root; load
     read_password "API password: " no-confirm
-    netrc="$(mktemp)"
-    trap 'rm -f "$netrc"' EXIT
-    make_netrc "$netrc" "$FS_USER" "$REPLY"
-    health_checks "$netrc"
-    api_test "https://example.com" 30000 "$netrc"
+    auth_file="$(mktemp)"
+    trap 'rm -f "$auth_file"' EXIT
+    make_curl_auth "$auth_file" "$FS_USER" "$REPLY"
+    health_checks "$auth_file"
+    api_test "https://example.com" 30000 "$auth_file"
     ;;
   test-target|test-cloudflare)
     root; load
     target="${1:-https://czbooks.net/n/s6kfa8/s6og98fd?chapterNumber=12}"
     timeout_ms="${2:-120000}"
     read_password "API password: " no-confirm
-    netrc="$(mktemp)"
-    trap 'rm -f "$netrc"' EXIT
-    make_netrc "$netrc" "$FS_USER" "$REPLY"
-    health_checks "$netrc"
-    api_test "$target" "$timeout_ms" "$netrc"
+    auth_file="$(mktemp)"
+    trap 'rm -f "$auth_file"' EXIT
+    make_curl_auth "$auth_file" "$FS_USER" "$REPLY"
+    health_checks "$auth_file"
+    api_test "$target" "$timeout_ms" "$auth_file"
     ;;
   set-credentials)
     root; load

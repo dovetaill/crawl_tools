@@ -87,17 +87,12 @@ get_public_ip(){
 urlencode_stdin(){
   python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read(), safe=""))'
 }
-netrc_quote(){
-  local value="$1"
-  value="${value//\\/\\\\}"
-  value="${value//\\"/\\\\\\"}"
-  printf '"%s"' "$value"
-}
-make_netrc(){
-  local file="$1" user="$2" pass="$3"
+make_curl_auth(){ # FILE USER PASSWORD: curl config; unlike a quoted netrc, it also works with curl < 7.84 (Ubuntu 22.04)
+  local file="$1" auth="$2:$3"
+  auth="${auth//\\/\\\\}"
+  auth="${auth//\"/\\\"}"
   umask 077
-  printf 'machine 127.0.0.1 login %s password %s\n' \
-    "$(netrc_quote "$user")" "$(netrc_quote "$pass")" > "$file"
+  printf 'user = "%s"\n' "$auth" > "$file"
   chmod 0600 "$file"
 }
 nginx_worker(){
@@ -1002,7 +997,7 @@ done
   die "Internal API did not become healthy within 180 seconds."
 }
 
-make_netrc "$TMP/netrc" "$USERNAME" "$PASSWORD"
+make_curl_auth "$TMP/curl_auth" "$USERNAME" "$PASSWORD"
 CODE=""
 for _ in $(seq 1 20); do
   CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "http://127.0.0.1:$PORT/health" || true)"
@@ -1010,7 +1005,7 @@ for _ in $(seq 1 20); do
   sleep 1
 done
 [[ "$CODE" == "401" ]] || die "Unauthenticated health check expected 401, got ${CODE:-no response}."
-CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --netrc-file "$TMP/netrc" "http://127.0.0.1:$PORT/health" || true)"
+CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --config "$TMP/curl_auth" "http://127.0.0.1:$PORT/health" || true)"
 [[ "$CODE" == "200" ]] || die "Authenticated health check expected 200, got ${CODE:-no response}."
 
 print_node_info

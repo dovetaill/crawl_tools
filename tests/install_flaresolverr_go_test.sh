@@ -104,6 +104,12 @@ EOF
   grep -Fq 'Invalid total memory' "$T/stderr"
 )
 
+# API credentials reach curl through a config file; quotes and backslashes must survive.
+auth_fn="$(sed -n '/^make_curl_auth(){/,/^}/p' "$ROOT/install_flaresolverr_go.sh")"
+[[ -n "$auth_fn" && "$auth_fn" == "$(sed -n '/^make_curl_auth(){/,/^}/p' "$ROOT/manage_flaresolverr_go.sh")" ]]
+(eval "$auth_fn"; make_curl_auth "$T/auth" niuniu 'a"b\c d')
+[[ "$(<"$T/auth")" == 'user = "niuniu:a\"b\\c d"' && "$(stat -c %a "$T/auth")" == 600 ]]
+
 # Watchdog: installer and manager must write identical files; exercise the script with PATH stubs.
 heredoc(){
   awk -v start="cat > \"\$$2\" <<'EOF'" '{l=$0; sub(/^[ \t]+/, "", l)} l==start{f=1; next} f&&$0=="EOF"{exit} f' "$1"
