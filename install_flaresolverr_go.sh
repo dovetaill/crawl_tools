@@ -2,9 +2,9 @@
 # Native FlareSolverr-Go installer for Debian 12/13 and Ubuntu 22.04/24.04.
 set -Eeuo pipefail
 
-# Our release: upstream v0.11.1 + patches/flaresolverr-go/v0.11.1-p2.patch, built by build_flaresolverr_go.sh.
+# Our release: upstream v0.11.1 + patches/flaresolverr-go/v0.11.1-p3.patch, built by build_flaresolverr_go.sh.
 # Keep version and checksums identical to manage_flaresolverr_go.sh (checked by the tests).
-FS_RELEASE="v0.11.1-p2"
+FS_RELEASE="v0.11.1-p3"
 DEFAULT_USER="niuniu"
 DEFAULT_PORT="52783"
 BRANCH="master"
@@ -30,8 +30,8 @@ INSTALLER="/usr/local/lib/flaresolverr-go/install_flaresolverr_go.sh"
 MANAGER="/usr/local/sbin/flaresolverr-go.sh"
 NODE_FILE="/root/flaresolverr-go-node.txt"
 
-SHA_AMD64="b8365199981f6f12d6ee70c19bcc6d2d9cf371319b0d3d4ed594dd9dfdf047e7"
-SHA_ARM64="f68ea41a1aad91f06abb91783346b66e6cd762ef842658256560eeb600d63796"
+SHA_AMD64="c29a10f5876a63e2b9342649e8bb3e92c8b14f093b891fe147ee8afa0e5163e8"
+SHA_ARM64="44c13de66e7fa7b545c72b4f69a8d6cdf337ac4eee8ac83c2531ca6a79598d82"
 RELEASE_URL="https://github.com/dovetaill/crawl_tools/releases/download/flaresolverr-go-$FS_RELEASE"
 
 log(){ echo "[flaresolverr-go] $*"; }

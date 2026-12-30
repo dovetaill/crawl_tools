@@ -557,12 +557,14 @@ sudo ss -lntp | grep -E '8191|52783'
 
 ### 13.7 发布版本
 
-安装、更新与重装都使用同一个发布版本：`install_flaresolverr_go.sh` 中的 `FS_RELEASE` 与 SHA256（`manage_flaresolverr_go.sh` 保持一致，由测试校验），二进制来自本仓库的 GitHub Release `flaresolverr-go-<版本>`。当前为 `v0.11.1-p2`，即上游 `v0.11.1` 加 `patches/flaresolverr-go/v0.11.1-p2.patch`，默认请求的行为与响应字段与原版一致：
+安装、更新与重装都使用同一个发布版本：`install_flaresolverr_go.sh` 中的 `FS_RELEASE` 与 SHA256（`manage_flaresolverr_go.sh` 保持一致，由测试校验），二进制来自本仓库的 GitHub Release `flaresolverr-go-<版本>`。当前为 `v0.11.1-p3`，即上游 `v0.11.1` 加 `patches/flaresolverr-go/v0.11.1-p3.patch`，默认请求的行为与响应字段与原版一致：
 
 - `waitInSeconds`：等待结束后重新读取页面，HTML、状态码、响应头与 Cookie 保持同一时刻（原版只刷新 Cookie）。
 - `waitForSelector` / `waitForSelectorTimeout`（可选参数，毫秒，默认 10000）：等到 CSS 选择器命中后再读取页面并执行 `executeJs`，期间跟随页面自身的跳转；超时仍返回当前页面，并以 `solution.waitForSelectorMatched=false` 标明。
 - 两阶段过盾后返回页面真实的 HTTP 状态（原版固定为 200）；状态码为 4xx/5xx 时，`message` 为 `Page returned with HTTP status N`，日志同样写明，不再显示 “Challenge solved successfully”。响应仍为 `status: ok` 并附带页面内容，由调用方判断。
 - 会话所在浏览器崩溃后，自动清除失效会话并释放 `MAX_SESSIONS` 名额，客户端可用同一 ID 重新创建。
+- 内置 ALTCHA 等待与经典滑块拖动：普通 `request.get` 即可等待 ALTCHA 自动完成并拖动滑块，不需要额外参数或页面注入。
+- ALTCHA / 滑块消失后，等待重载文档的正文解析完成且非空再读取 HTML，避免只返回 `<head>` 的半截页面。
 
 会话会额外启动一个浏览器进程（实测约多占 190MB），`1G` 内存节点不建议使用 `sessions.create`。
 
@@ -576,9 +578,9 @@ sudo ss -lntp | grep -E '8191|52783'
 
 ## 14. 站点专用扩展：半夏小说 ALTCHA + 滑块（banxia-scraper）
 
-`banxia-scraper/` 是针对 `https://www.banxia.tw/` 的独立 Playwright 抓取器，不依赖 FlareSolverr-Go，也不修改上面第 13 节的代理服务。它解决的是 FlareSolverr-Go 无法覆盖的两点：
+`banxia-scraper/` 是针对 `https://www.banxia.tw/` 的独立 Playwright 抓取器，不依赖 FlareSolverr-Go，也不修改上面第 13 节的代理服务。它是备用方案；从 `v0.11.1-p3` 起，FlareSolverr-Go 已内置 ALTCHA 等待、滑块拖动和重载正文等待，普通 `request.get` 即可返回完整 HTML。独立工具适用于需要直接输出目录/章节数据的场景：
 
-1. 数据中心 / VPS 出口在 ALTCHA 之后还会下发一个 `403 滑动验证` 页面；FlareSolverr-Go 原生不会拖动这个滑块，默认 `request.get` 也可能在 ALTCHA 完成前就返回 `403 Verification`。
+1. 数据中心 / VPS 出口在 ALTCHA 之后还会下发一个 `403 滑动验证` 页面；旧版 FlareSolverr-Go 不会拖动这个滑块，默认 `request.get` 也可能在 ALTCHA 完成前就返回 `403 Verification`。
 2. 目录页章节链接使用运行时混淆脚本（`javascript:;` + `atob`/异或），章节页正文也由反自动化脚本在浏览器内解密。
 
 脚本用系统 Chromium（无头即可）自己执行 ALTCHA、拖滑块、解析混淆目录并读取解密后的正文。已在 Debian 13 VPS 上实测：

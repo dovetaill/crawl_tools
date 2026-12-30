@@ -200,8 +200,268 @@ index 661ccbf..6c34905 100644
  // teardown closes a session's page and hands its browser back: dedicated
  // browsers are cleaned up, pooled ones released. The caller must have won the
  // session's closing flag and removed it from the map, so teardown runs exactly
+diff --git a/internal/solver/interstitial.go b/internal/solver/interstitial.go
+new file mode 100644
+index 0000000..46e0271
+--- /dev/null
++++ b/internal/solver/interstitial.go
+@@ -0,0 +1,194 @@
++package solver
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"math"
++	"strings"
++	"time"
++
++	"github.com/go-rod/rod"
++	"github.com/go-rod/rod/lib/proto"
++)
++
++// interstitialKind identifies a non-Cloudflare verification page that needs
++// the browser to stay alive while client-side JS finishes the challenge.
++type interstitialKind int
++
++const (
++	interstitialNone interstitialKind = iota
++	interstitialALTCHA
++	interstitialSlider
++)
++
++// interstitialRect is a viewport-relative CSS-pixel rectangle as returned by
++// Element.getBoundingClientRect(). Input.dispatchMouseEvent uses the same
++// coordinate space, so these values can be passed straight to rod's Mouse.
++type interstitialRect struct {
++	X      float64 `json:"x"`
++	Y      float64 `json:"y"`
++	Width  float64 `json:"width"`
++	Height float64 `json:"height"`
++}
++
++// interstitialState is the result of a single probe of the current document.
++type interstitialState struct {
++	Kind    string            `json:"kind"`
++	Track   *interstitialRect `json:"track,omitempty"`
++	Handler *interstitialRect `json:"handler,omitempty"`
++}
++
++// interstitialProbeJS reports whether the current document is a verification
++// interstitial. It is deliberately conservative: ALTCHA requires the title /
++// status text to say verification is in progress, and the slider requires the
++// classic #slider/.handler structure. Normal pages that merely embed an ALTCHA
++// widget or a slider control are therefore not treated as interstitials.
++const interstitialProbeJS = `() => {
++  const title = document.title || '';
++  const track = document.querySelector('#slider');
++  const handler = document.querySelector('#slider .handler');
++  if (track && handler) {
++    const titleMatch = /滑动|slide\s*verif|drag\s*to\s*verif/i.test(title);
++    const structureMatch = !!document.querySelector('.slideBox .slider .drag_text') ||
++      !!document.querySelector('#slider .drag_bg');
++    if (titleMatch || structureMatch) {
++      const tr = track.getBoundingClientRect();
++      const hr = handler.getBoundingClientRect();
++      if (tr.width > 0 && hr.width > 0 && hr.height > 0) {
++        return JSON.stringify({
++          kind: 'slider',
++          track: { x: tr.left, y: tr.top, width: tr.width, height: tr.height },
++          handler: { x: hr.left, y: hr.top, width: hr.width, height: hr.height }
++        });
++      }
++    }
++  }
++
++  const altcha = document.querySelector('altcha-widget, #altcha-checkbox-altcha') ||
++    document.querySelector('script[src*="altcha"]');
++  const text = (document.body && document.body.innerText) || '';
++  const verificationTitle = /^(verification|验证)\b/i.test(title.trim()) ||
++    /^verification$/i.test(title.trim());
++  const verificationText = /verification is in progress|正在验证/i.test(text);
++  if (altcha && (verificationTitle || verificationText)) {
++    return JSON.stringify({ kind: 'altcha' });
++  }
++  return JSON.stringify({ kind: 'none' });
++}`
++
++// detectInterstitial probes the page for an ALTCHA or slider verification
++// interstitial. Errors are expected while the page is navigating and are
++// handled by the solve loop as a transient condition.
++func detectInterstitial(page *rod.Page) (interstitialState, error) {
++	var st interstitialState
++	res, err := page.Timeout(2 * time.Second).Eval(interstitialProbeJS)
++	if err != nil {
++		return st, err
++	}
++	raw := res.Value.Str()
++	if raw == "" {
++		return st, fmt.Errorf("empty interstitial probe result")
++	}
++	if err := json.Unmarshal([]byte(raw), &st); err != nil {
++		return st, fmt.Errorf("decode interstitial probe: %w", err)
++	}
++	switch st.Kind {
++	case "altcha":
++		return interstitialState{Kind: st.Kind}, nil
++	case "slider":
++		if st.Track == nil || st.Handler == nil {
++			return st, fmt.Errorf("slider probe returned incomplete geometry")
++		}
++		return st, nil
++	default:
++		return interstitialState{Kind: "none"}, nil
++	}
++}
++
++// interstitialTitle reports whether a title belongs to one of the known
++// verification interstitials. It is only consulted after an interstitial has
++// been seen during this solve, so it cannot misclassify an unrelated page.
++func interstitialTitle(title string) bool {
++	t := strings.ToLower(strings.TrimSpace(title))
++	return t == "verification" || strings.Contains(t, "滑动验证") || t == "验证" ||
++		strings.Contains(t, "verification is in progress")
++}
++
++type sliderPoint struct {
++	X float64
++	Y float64
++}
++
++// sliderDragPoints builds the mouse path for dragging the slider handle from
++// its current centre to the far right end of the track. The endpoint mirrors
++// the browser calculation: the handle's left edge must travel trackWidth minus
++// handleWidth, which is equivalent to moving the handle centre to
++// track.right - handleWidth/2. A tiny vertical wave keeps the path from being
++// a perfectly horizontal line.
++func sliderDragPoints(st interstitialState, steps int) []sliderPoint {
++	if steps < 1 || st.Track == nil || st.Handler == nil {
++		return nil
++	}
++	startX := st.Handler.X + st.Handler.Width/2
++	endX := st.Track.X + st.Track.Width - st.Handler.Width/2
++	y := st.Handler.Y + st.Handler.Height/2
++	points := make([]sliderPoint, 0, steps+1)
++	points = append(points, sliderPoint{X: startX, Y: y})
++	for i := 1; i <= steps; i++ {
++		frac := float64(i) / float64(steps)
++		points = append(points, sliderPoint{
++			X: startX + (endX-startX)*frac,
++			Y: y + math.Sin(float64(i)/3)*1.2,
++		})
++	}
++	return points
++}
++
++// dragInterstitialSlider performs a trusted CDP mouse drag on the slider
++// handle. The site updates the handle position on document mousemove and
++// submits the verification on mouseup, so the pointer must stay down across
++// the intermediate moves and be released at the right end.
++func dragInterstitialSlider(ctx context.Context, page *rod.Page, st interstitialState) error {
++	points := sliderDragPoints(st, 18)
++	if len(points) == 0 {
++		return fmt.Errorf("no slider drag points")
++	}
++	mouse := page.Mouse
++	if mouse == nil {
++		return fmt.Errorf("page mouse is unavailable")
++	}
++
++	if err := mouse.MoveTo(proto.Point{X: points[0].X, Y: points[0].Y}); err != nil {
++		return fmt.Errorf("move to slider handle: %w", err)
++	}
++	if err := mouse.Down(proto.InputMouseButtonLeft, 1); err != nil {
++		return fmt.Errorf("press slider handle: %w", err)
++	}
++	released := false
++	defer func() {
++		if !released {
++			_ = mouse.Up(proto.InputMouseButtonLeft, 1)
++		}
++	}()
++
++	for i, pt := range points[1:] {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		if err := mouse.MoveTo(proto.Point{X: pt.X, Y: pt.Y}); err != nil {
++			return fmt.Errorf("drag slider step %d: %w", i+1, err)
++		}
++		if !sleepWithContext(ctx, 22*time.Millisecond) {
++			return ctx.Err()
++		}
++	}
++	if !sleepWithContext(ctx, 120*time.Millisecond) {
++		return ctx.Err()
++	}
++	if err := mouse.Up(proto.InputMouseButtonLeft, 1); err != nil {
++		return fmt.Errorf("release slider handle: %w", err)
++	}
++	released = true
++	return nil
++}
+diff --git a/internal/solver/interstitial_test.go b/internal/solver/interstitial_test.go
+new file mode 100644
+index 0000000..9989dae
+--- /dev/null
++++ b/internal/solver/interstitial_test.go
+@@ -0,0 +1,54 @@
++package solver
++
++import (
++	"math"
++	"testing"
++)
++
++func TestInterstitialTitle(t *testing.T) {
++	tests := []struct {
++		title string
++		want  bool
++	}{
++		{"Verification", true},
++		{"verification", true},
++		{"滑动验证", true},
++		{"Example Domain", false},
++		{"", false},
++	}
++	for _, tt := range tests {
++		if got := interstitialTitle(tt.title); got != tt.want {
++			t.Errorf("interstitialTitle(%q) = %v, want %v", tt.title, got, tt.want)
++		}
++	}
++}
++
++func TestSliderDragPoints(t *testing.T) {
++	st := interstitialState{
++		Kind:    "slider",
++		Track:   &interstitialRect{X: 100, Y: 200, Width: 300, Height: 34},
++		Handler: &interstitialRect{X: 100, Y: 200, Width: 40, Height: 32},
++	}
++	points := sliderDragPoints(st, 18)
++	if len(points) != 19 {
++		t.Fatalf("got %d points, want 19", len(points))
++	}
++	first, last := points[0], points[len(points)-1]
++	if first.X != 120 || first.Y != 216 {
++		t.Errorf("first point = (%v,%v), want (120,216)", first.X, first.Y)
++	}
++	// Handle centre travels from track.left+handleWidth/2 (120) to
++	// track.right-handleWidth/2 (380), a delta of 260 = 300 - 40.
++	if math.Abs(last.X-380) > 1e-9 {
++		t.Errorf("last X = %v, want 380", last.X)
++	}
++	if math.Abs(last.Y-216) > 1.2+1e-9 {
++		t.Errorf("last Y = %v, outside the expected jitter range", last.Y)
++	}
++	if got := sliderDragPoints(st, 0); got != nil {
++		t.Errorf("zero steps should return nil, got %v", got)
++	}
++	if got := sliderDragPoints(interstitialState{}, 18); got != nil {
++		t.Errorf("missing geometry should return nil, got %v", got)
++	}
++}
 diff --git a/internal/solver/solver.go b/internal/solver/solver.go
-index c30a0dd..5177a3e 100644
+index c30a0dd..3a1c697 100644
 --- a/internal/solver/solver.go
 +++ b/internal/solver/solver.go
 @@ -63,6 +63,7 @@ type Result struct {
@@ -289,7 +549,7 @@ index c30a0dd..5177a3e 100644
  		// Re-fetch cookies after wait — JavaScript may set cookies during the delay
  		// (fixes Python FlareSolverr issue #1652, PR #1692)
  		freshCookies, err := proto.NetworkGetAllCookies{}.Call(page)
-@@ -907,6 +930,75 @@ func (s *Solver) applyPostSolveProcessing(ctx context.Context, page *rod.Page, o
+@@ -907,6 +930,105 @@ func (s *Solver) applyPostSolveProcessing(ctx context.Context, page *rod.Page, o
  	}
  }
  
@@ -339,6 +599,36 @@ index c30a0dd..5177a3e 100644
 +	}
 +}
 +
++// postInterstitialDOMTimeout bounds how long the solve loop waits for the
++// document body after an ALTCHA or slider interstitial disappears. The title
++// (and therefore the browser's page info) can become the final page's title
++// while the new document's body is still being parsed, so returning as soon as
++// the interstitial is gone can capture only the <head>.
++const postInterstitialDOMTimeout = 5 * time.Second
++
++// waitForPostInterstitialDOM waits until the current document has finished
++// parsing and has a non-empty body. It is only used after a verification
++// interstitial was seen, so ordinary pages are never delayed by it.
++func waitForPostInterstitialDOM(ctx context.Context, page *rod.Page) bool {
++	ctx, cancel := context.WithTimeout(ctx, postInterstitialDOMTimeout)
++	defer cancel()
++	page = page.Context(ctx)
++
++	for {
++		res, err := page.Eval(`() => {
++			const body = document.body;
++			return document.readyState !== 'loading' && !!body &&
++				(body.childElementCount > 0 || (body.textContent || '').trim().length > 0);
++		}`)
++		if err == nil && res.Value.Bool() {
++			return true
++		}
++		if !sleepWithContext(ctx, 100*time.Millisecond) {
++			return false
++		}
++	}
++}
++
 +// refreshResult replaces what result says about the page (HTML, URL, status,
 +// headers, cookies, storage, screenshot) with the page's current state. When
 +// the page cannot be read, or its URL fails validation, result is left as it
@@ -365,7 +655,7 @@ index c30a0dd..5177a3e 100644
  // solveHCaptchaExternal buys an hCaptcha solution through the request's external
  // solver, which injects the token (escaped) into the page. It shares the
  // request's budget with solveTurnstileExternal.
-@@ -1194,7 +1286,6 @@ func (s *Solver) solveWithReconnect(ctx context.Context, _ *rod.Browser, opts *S
+@@ -1194,7 +1316,6 @@ func (s *Solver) solveWithReconnect(ctx context.Context, _ *rod.Browser, opts *S
  			!strings.Contains(titleLower, "please wait") &&
  			!strings.Contains(titleLower, "performing security") {
  			targetPage = p
@@ -373,7 +663,7 @@ index c30a0dd..5177a3e 100644
  			break
  		}
  	}
-@@ -1218,9 +1309,36 @@ func (s *Solver) solveWithReconnect(ctx context.Context, _ *rod.Browser, opts *S
+@@ -1218,9 +1339,36 @@ func (s *Solver) solveWithReconnect(ctx context.Context, _ *rod.Browser, opts *S
  	}
  	defer networkCleanup()
  
@@ -410,7 +700,78 @@ index c30a0dd..5177a3e 100644
  // setCookies sets cookies on the page before navigation.
  func (s *Solver) setCookies(page *rod.Page, cookies []types.RequestCookie, targetURL string) error {
  	if len(cookies) == 0 {
-@@ -2867,8 +2985,13 @@ func (s *Solver) buildResultWithHTML(ctx context.Context, page *rod.Page, html s
+@@ -1717,6 +1865,10 @@ func (s *Solver) solveLoop(ctx context.Context, page *rod.Page, sp solveParams)
+ 
+ 	// Track Turnstile solve attempts for external solver fallback
+ 	turnstileAttempts := 0
++	// sawInterstitial keeps the loop alive across the navigation/reload that
++	// follows an ALTCHA verification or slider drag, when the title can briefly
++	// be empty and a fresh document is not ready to probe yet.
++	sawInterstitial := false
+ 
+ 	for attempt := 0; attempt < maxAttempts; attempt++ {
+ 		// Check context at the start of each iteration to fail fast
+@@ -1739,6 +1891,59 @@ func (s *Solver) solveLoop(ctx context.Context, page *rod.Page, sp solveParams)
+ 			continue
+ 		}
+ 
++		// Non-Cloudflare verification interstitials. ALTCHA (and similar
++		// proof-of-work widgets) verify automatically in the page and then
++		// reload; the browser must simply stay open until that finishes. Some
++		// sites follow ALTCHA with a drag-to-end slider which needs a real
++		// trusted pointer drag. These checks run before the Cloudflare
++		// challenge detection so such pages are never returned as "no
++		// challenge" while verification is still in progress.
++		interstitial, interErr := detectInterstitial(page)
++		if interErr != nil {
++			log.Debug().Err(interErr).Msg("Interstitial probe failed (page may be navigating)")
++			if !sleepWithContext(ctx, humanize.RandomPollInterval()) {
++				return nil, types.NewChallengeTimeoutError(url)
++			}
++			continue
++		}
++		switch interstitial.Kind {
++		case "altcha":
++			sawInterstitial = true
++			log.Debug().Str("title", title).Msg("ALTCHA verification in progress; waiting for the page to finish")
++			if !sleepWithContext(ctx, 500*time.Millisecond) {
++				return nil, types.NewChallengeTimeoutError(url)
++			}
++			continue
++		case "slider":
++			sawInterstitial = true
++			log.Info().Str("title", title).Msg("Slider verification detected; dragging handle to the end")
++			if err := dragInterstitialSlider(ctx, page, interstitial); err != nil {
++				log.Warn().Err(err).Msg("Slider drag failed; will retry while the challenge is still present")
++			}
++			if !sleepWithContext(ctx, 800*time.Millisecond) {
++				return nil, types.NewChallengeTimeoutError(url)
++			}
++			continue
++		}
++		if sawInterstitial && (strings.TrimSpace(title) == "" || interstitialTitle(title)) {
++			// The reload after a solved interstitial is still in flight.
++			log.Debug().Str("title", title).Msg("Waiting for interstitial reload to finish")
++			if !sleepWithContext(ctx, 500*time.Millisecond) {
++				return nil, types.NewChallengeTimeoutError(url)
++			}
++			continue
++		}
++		if sawInterstitial {
++			if !waitForPostInterstitialDOM(ctx, page) {
++				if ctx.Err() != nil {
++					return nil, types.NewChallengeTimeoutError(url)
++				}
++				log.Debug().Str("title", title).Msg("Waiting for page body after interstitial")
++				continue
++			}
++			sawInterstitial = false
++		}
++
+ 		// Check if title indicates a challenge
+ 		challengeInTitle := titleHasChallenge(title, s.getSelectors().ChallengeTitles)
+ 
+@@ -2867,8 +3072,13 @@ func (s *Solver) buildResultWithHTML(ctx context.Context, page *rod.Page, html s
  		}
  	}
  
@@ -424,7 +785,7 @@ index c30a0dd..5177a3e 100644
  		Int("cookies_count", len(cookies)).
  		Int("html_length", len(html)).
  		Bool("html_truncated", htmlTruncated).
-@@ -2876,7 +2999,7 @@ func (s *Solver) buildResultWithHTML(ctx context.Context, page *rod.Page, html s
+@@ -2876,7 +3086,7 @@ func (s *Solver) buildResultWithHTML(ctx context.Context, page *rod.Page, html s
  		Bool("has_screenshot", screenshotBase64 != "").
  		Int("localStorage_count", len(localStorage)).
  		Int("sessionStorage_count", len(sessionStorage)).
@@ -433,7 +794,7 @@ index c30a0dd..5177a3e 100644
  
  	return &Result{
  		Success:         true,
-@@ -3360,7 +3483,8 @@ func (s *Solver) SolveWithPage(ctx context.Context, page *rod.Page, opts *SolveO
+@@ -3360,7 +3570,8 @@ func (s *Solver) SolveWithPage(ctx context.Context, page *rod.Page, opts *SolveO
  	}
  
  	// Solve with DNS pinning
@@ -443,7 +804,7 @@ index c30a0dd..5177a3e 100644
  	if err != nil {
  		return nil, fmt.Errorf("solve loop failed for %s: %w", opts.URL, err)
  	}
-@@ -3368,7 +3492,7 @@ func (s *Solver) SolveWithPage(ctx context.Context, page *rod.Page, opts *SolveO
+@@ -3368,7 +3579,7 @@ func (s *Solver) SolveWithPage(ctx context.Context, page *rod.Page, opts *SolveO
  	// Post-solve processing: download re-fetch, custom JS, waitInSeconds.
  	// Shared with the non-session Solve path so executeJs/download/cookie
  	// re-fetch behave identically whether or not a session is active.

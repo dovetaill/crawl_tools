@@ -4,7 +4,7 @@ set -Eeuo pipefail
 APP="flaresolverr-go"
 APP_USER="flaresolverr-go"
 APP_GROUP="flaresolverr-go"
-VERSION="v0.11.1-p2" # keep version and checksums identical to install_flaresolverr_go.sh
+VERSION="v0.11.1-p3" # keep version and checksums identical to install_flaresolverr_go.sh
 BRANCH="master"
 ETC="/etc/flaresolverr-go"
 CONFIG="$ETC/node.conf"
@@ -29,8 +29,8 @@ BIN_LINK="/usr/local/bin/flaresolverr-go.sh"
 NODE_FILE="/root/flaresolverr-go-node.txt"
 BACKUPS="/var/backups/flaresolverr-go"
 
-SHA_AMD64="b8365199981f6f12d6ee70c19bcc6d2d9cf371319b0d3d4ed594dd9dfdf047e7"
-SHA_ARM64="f68ea41a1aad91f06abb91783346b66e6cd762ef842658256560eeb600d63796"
+SHA_AMD64="c29a10f5876a63e2b9342649e8bb3e92c8b14f093b891fe147ee8afa0e5163e8"
+SHA_ARM64="44c13de66e7fa7b545c72b4f69a8d6cdf337ac4eee8ac83c2531ca6a79598d82"
 RELEASE_URL="https://github.com/dovetaill/crawl_tools/releases/download/flaresolverr-go-$VERSION"
 
 log(){ echo "[flaresolverr-go] $*"; }
