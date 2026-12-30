@@ -30,8 +30,8 @@ INSTALLER="/usr/local/lib/flaresolverr-go/install_flaresolverr_go.sh"
 MANAGER="/usr/local/sbin/flaresolverr-go.sh"
 NODE_FILE="/root/flaresolverr-go-node.txt"
 
-SHA_AMD64="b53f67cf8c0b5cfdd699e70b2aca47deecb775fa59f0433353fdbbc16ad86546"
-SHA_ARM64="989a83813137c48542f65bd072b1b381550019809ff2637003fc671f29021d6d"
+SHA_AMD64="b8365199981f6f12d6ee70c19bcc6d2d9cf371319b0d3d4ed594dd9dfdf047e7"
+SHA_ARM64="f68ea41a1aad91f06abb91783346b66e6cd762ef842658256560eeb600d63796"
 RELEASE_URL="https://github.com/dovetaill/crawl_tools/releases/download/flaresolverr-go-$FS_RELEASE"
 
 log(){ echo "[flaresolverr-go] $*"; }
