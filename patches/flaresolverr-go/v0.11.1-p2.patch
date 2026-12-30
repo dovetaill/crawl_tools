@@ -22,7 +22,7 @@ index 21861f8..31b6cd9 100644
  | `rateLimited` | bool | `true` if rate limiting detected (optional) |
  | `suggestedDelayMs` | int | Recommended delay before retry in ms (optional) |
 diff --git a/internal/handlers/handlers.go b/internal/handlers/handlers.go
-index 661eca5..afc9044 100644
+index 661eca5..1c63318 100644
 --- a/internal/handlers/handlers.go
 +++ b/internal/handlers/handlers.go
 @@ -890,6 +890,8 @@ func (h *Handler) handleRequest(w http.ResponseWriter, ctx context.Context, req
@@ -59,6 +59,55 @@ index 661eca5..afc9044 100644
  	// Detect rate limiting in the response
  	rateLimitInfo := ratelimit.Detect(result.StatusCode, result.HTML)
  	if rateLimitInfo.Detected {
+@@ -1348,7 +1361,7 @@ func (h *Handler) writeSuccess(w http.ResponseWriter, result *solver.Result, coo
+ 
+ 	resp := types.Response{
+ 		Status:    types.StatusOK,
+-		Message:   "Challenge solved successfully",
++		Message:   resultMessage(result.StatusCode),
+ 		StartTime: startTime.UnixMilli(),
+ 		EndTime:   time.Now().UnixMilli(),
+ 		Version:   version.Full(),
+@@ -1357,6 +1370,15 @@ func (h *Handler) writeSuccess(w http.ResponseWriter, result *solver.Result, coo
+ 	h.writeJSONResponse(w, http.StatusOK, resp)
+ }
+ 
++// resultMessage describes a returned page. An error status is passed on to the
++// caller with the page, but it is not a solved challenge.
++func resultMessage(statusCode int) string {
++	if statusCode >= http.StatusBadRequest {
++		return fmt.Sprintf("Page returned with HTTP status %d", statusCode)
++	}
++	return "Challenge solved successfully"
++}
++
+ // addDomainHeaders adds X-Domain-* headers to the response.
+ func (h *Handler) addDomainHeaders(w http.ResponseWriter, domain string) {
+ 	if h.domainStats == nil {
+diff --git a/internal/handlers/result_message_test.go b/internal/handlers/result_message_test.go
+new file mode 100644
+index 0000000..8a8f931
+--- /dev/null
++++ b/internal/handlers/result_message_test.go
+@@ -0,0 +1,18 @@
++package handlers
++
++import (
++	"strconv"
++	"strings"
++	"testing"
++)
++
++func TestResultMessageDoesNotClaimSuccessForErrorPages(t *testing.T) {
++	for _, code := range []int{400, 403, 404, 429, 503} {
++		if m := resultMessage(code); strings.Contains(m, "solved") || !strings.Contains(m, strconv.Itoa(code)) {
++			t.Errorf("status %d reported as %q", code, m)
++		}
++	}
++	if m := resultMessage(200); m != "Challenge solved successfully" {
++		t.Errorf("status 200 reported as %q", m)
++	}
++}
 diff --git a/internal/session/hosted_test.go b/internal/session/hosted_test.go
 index a43c25a..3a4f1d2 100644
 --- a/internal/session/hosted_test.go
@@ -152,7 +201,7 @@ index 661ccbf..6c34905 100644
  // browsers are cleaned up, pooled ones released. The caller must have won the
  // session's closing flag and removed it from the map, so teardown runs exactly
 diff --git a/internal/solver/solver.go b/internal/solver/solver.go
-index c30a0dd..431b243 100644
+index c30a0dd..5177a3e 100644
 --- a/internal/solver/solver.go
 +++ b/internal/solver/solver.go
 @@ -63,6 +63,7 @@ type Result struct {
@@ -316,7 +365,75 @@ index c30a0dd..431b243 100644
  // solveHCaptchaExternal buys an hCaptcha solution through the request's external
  // solver, which injects the token (escaped) into the page. It shares the
  // request's budget with solveTurnstileExternal.
-@@ -3360,7 +3452,8 @@ func (s *Solver) SolveWithPage(ctx context.Context, page *rod.Page, opts *SolveO
+@@ -1194,7 +1286,6 @@ func (s *Solver) solveWithReconnect(ctx context.Context, _ *rod.Browser, opts *S
+ 			!strings.Contains(titleLower, "please wait") &&
+ 			!strings.Contains(titleLower, "performing security") {
+ 			targetPage = p
+-			log.Info().Str("title", pInfo.Title).Str("url", security.RedactURL(pInfo.URL)).Msg("Challenge resolved via two-phase bypass!")
+ 			break
+ 		}
+ 	}
+@@ -1218,9 +1309,36 @@ func (s *Solver) solveWithReconnect(ctx context.Context, _ *rod.Browser, opts *S
+ 	}
+ 	defer networkCleanup()
+ 
++	// The page loaded before capture was attached, so ask the document itself:
++	// capture would report its default of 200. A changed title alone does not
++	// mean the page was served, a 403 or a human-verification page has one too.
++	status := documentStatus(solveCtx, targetPage)
++	if status > 0 && networkCapture != nil && networkCapture.URL() == "" {
++		networkCapture.SetResponse(status, nil, opts.URL)
++	}
++	if status >= 400 {
++		log.Warn().Int("status_code", status).Str("url", security.RedactURL(opts.URL)).Msg("Two-phase bypass ended on an error page")
++	} else {
++		log.Info().Int("status_code", status).Str("url", security.RedactURL(opts.URL)).Msg("Two-phase bypass finished")
++	}
++
+ 	return s.buildResult(solveCtx, targetPage, s.newSolveParams(opts, networkCapture, nil))
+ }
+ 
++// documentStatus returns the HTTP status the current document was served with,
++// or 0 if the browser does not report it.
++func documentStatus(ctx context.Context, page *rod.Page) int {
++	res, err := page.Context(ctx).Eval(`() => {
++		const nav = performance.getEntriesByType('navigation')[0];
++		return (nav && nav.responseStatus) || 0;
++	}`)
++	if err != nil {
++		log.Debug().Err(err).Msg("Could not read the document status")
++		return 0
++	}
++	return res.Value.Int()
++}
++
+ // setCookies sets cookies on the page before navigation.
+ func (s *Solver) setCookies(page *rod.Page, cookies []types.RequestCookie, targetURL string) error {
+ 	if len(cookies) == 0 {
+@@ -2867,8 +2985,13 @@ func (s *Solver) buildResultWithHTML(ctx context.Context, page *rod.Page, html s
+ 		}
+ 	}
+ 
++	outcome := "Solve completed successfully"
++	if statusCode >= 400 {
++		outcome = "Page returned with an error status"
++	}
+ 	log.Info().
+ 		Str("url", security.RedactURL(currentURL)).
++		Int("status_code", statusCode).
+ 		Int("cookies_count", len(cookies)).
+ 		Int("html_length", len(html)).
+ 		Bool("html_truncated", htmlTruncated).
+@@ -2876,7 +2999,7 @@ func (s *Solver) buildResultWithHTML(ctx context.Context, page *rod.Page, html s
+ 		Bool("has_screenshot", screenshotBase64 != "").
+ 		Int("localStorage_count", len(localStorage)).
+ 		Int("sessionStorage_count", len(sessionStorage)).
+-		Msg("Solve completed successfully")
++		Msg(outcome)
+ 
+ 	return &Result{
+ 		Success:         true,
+@@ -3360,7 +3483,8 @@ func (s *Solver) SolveWithPage(ctx context.Context, page *rod.Page, opts *SolveO
  	}
  
  	// Solve with DNS pinning
@@ -326,7 +443,7 @@ index c30a0dd..431b243 100644
  	if err != nil {
  		return nil, fmt.Errorf("solve loop failed for %s: %w", opts.URL, err)
  	}
-@@ -3368,7 +3461,7 @@ func (s *Solver) SolveWithPage(ctx context.Context, page *rod.Page, opts *SolveO
+@@ -3368,7 +3492,7 @@ func (s *Solver) SolveWithPage(ctx context.Context, page *rod.Page, opts *SolveO
  	// Post-solve processing: download re-fetch, custom JS, waitInSeconds.
  	// Shared with the non-session Solve path so executeJs/download/cookie
  	// re-fetch behave identically whether or not a session is active.

@@ -557,16 +557,17 @@ sudo ss -lntp | grep -E '8191|52783'
 
 ### 13.7 发布版本
 
-安装、更新与重装都使用同一个发布版本：`install_flaresolverr_go.sh` 中的 `FS_RELEASE` 与 SHA256（`manage_flaresolverr_go.sh` 保持一致，由测试校验），二进制来自本仓库的 GitHub Release `flaresolverr-go-<版本>`。当前为 `v0.11.1-p1`，即上游 `v0.11.1` 加 `patches/flaresolverr-go/v0.11.1-p1.patch`，默认请求的行为与响应字段与原版一致：
+安装、更新与重装都使用同一个发布版本：`install_flaresolverr_go.sh` 中的 `FS_RELEASE` 与 SHA256（`manage_flaresolverr_go.sh` 保持一致，由测试校验），二进制来自本仓库的 GitHub Release `flaresolverr-go-<版本>`。当前为 `v0.11.1-p2`，即上游 `v0.11.1` 加 `patches/flaresolverr-go/v0.11.1-p2.patch`，默认请求的行为与响应字段与原版一致：
 
 - `waitInSeconds`：等待结束后重新读取页面，HTML、状态码、响应头与 Cookie 保持同一时刻（原版只刷新 Cookie）。
 - `waitForSelector` / `waitForSelectorTimeout`（可选参数，毫秒，默认 10000）：等到 CSS 选择器命中后再读取页面并执行 `executeJs`，期间跟随页面自身的跳转；超时仍返回当前页面，并以 `solution.waitForSelectorMatched=false` 标明。
+- 两阶段过盾后返回页面真实的 HTTP 状态（原版固定为 200）；状态码为 4xx/5xx 时，`message` 为 `Page returned with HTTP status N`，日志同样写明，不再显示 “Challenge solved successfully”。响应仍为 `status: ok` 并附带页面内容，由调用方判断。
 - 会话所在浏览器崩溃后，自动清除失效会话并释放 `MAX_SESSIONS` 名额，客户端可用同一 ID 重新创建。
 
 会话会额外启动一个浏览器进程（实测约多占 190MB），`1G` 内存节点不建议使用 `sessions.create`。
 
 发布新版本：
 
-1. 更新补丁，并修改两个脚本中的版本号；运行 `bash build_flaresolverr_go.sh dist`（可复现构建，会校验上游提交、打补丁、测试并构建 amd64 / arm64），把输出的 SHA256 写入两个脚本后再次运行，直至通过。
+1. 更新补丁，编写同名的发布说明 `patches/flaresolverr-go/<版本>.md`，并修改两个脚本中的版本号；运行 `bash build_flaresolverr_go.sh dist`（可复现构建，会校验上游提交、打补丁、测试并构建 amd64 / arm64），把输出的 SHA256 写入两个脚本后再次运行，直至通过。
 2. 提交后推送标签 `flaresolverr-go-<版本>`，GitHub Actions 重新构建，校验和一致才会发布。
 3. 在单个节点验证后，再把提交推送到 `master`：从此新安装与所有节点的更新都使用该版本。

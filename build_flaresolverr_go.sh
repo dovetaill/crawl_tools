@@ -5,7 +5,7 @@
 # Usage: bash build_flaresolverr_go.sh [OUTPUT_DIR]     (needs git, Go and network access)
 set -Eeuo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-RELEASE="$(sed -n 's/^FS_RELEASE="\(.*\)"$/\1/p' "$ROOT/install_flaresolverr_go.sh")" # e.g. v0.11.1-p1
+RELEASE="$(sed -n 's/^FS_RELEASE="\(.*\)"$/\1/p' "$ROOT/install_flaresolverr_go.sh")" # e.g. v0.11.1-p2
 TAG="${RELEASE%-p*}"
 COMMIT="7dad440870972ec65831059c06590a9b96371438"
 export GOTOOLCHAIN="go1.26.8" # the toolchain of the upstream release binary
