@@ -4,7 +4,7 @@ set -Eeuo pipefail
 APP="flaresolverr-go"
 APP_USER="flaresolverr-go"
 APP_GROUP="flaresolverr-go"
-VERSION="v0.11.1"
+VERSION="v0.11.1-p1" # keep version and checksums identical to install_flaresolverr_go.sh
 BRANCH="master"
 ETC="/etc/flaresolverr-go"
 CONFIG="$ETC/node.conf"
@@ -27,9 +27,11 @@ MANAGER="/usr/local/sbin/flaresolverr-go.sh"
 LEGACY="/usr/local/sbin/flaresolverr-go-manage"
 BIN_LINK="/usr/local/bin/flaresolverr-go.sh"
 NODE_FILE="/root/flaresolverr-go-node.txt"
+BACKUPS="/var/backups/flaresolverr-go"
 
-SHA_AMD64="abbb6d6cd40cff6a88aa3938cea82b9131f847322469e2359f181fa9e550a0c1"
-SHA_ARM64="59b11e0ff9a2724662c3ca1b865b8b555d5012c3b7976028e383a6033a8ec920"
+SHA_AMD64="a8babcd0d9d7f4122032935633089fb679c8ebecf632c72924ff4968636952e3"
+SHA_ARM64="519438613b627bb278f3bb7e18373509116f2fa86c528cb3fbeeed056ee5a296"
+RELEASE_URL="https://github.com/dovetaill/crawl_tools/releases/download/flaresolverr-go-$VERSION"
 
 log(){ echo "[flaresolverr-go] $*"; }
 die(){ echo "[flaresolverr-go] ERROR: $*" >&2; exit 1; }
@@ -140,7 +142,7 @@ write_node_info(){
 }
 wait_internal_health(){
   local i
-  for i in $(seq 1 180); do
+  for i in $(seq 1 "${FS_HEALTH_WAIT:-180}"); do
     if curl -fsS --max-time 4 http://127.0.0.1:8191/health >/dev/null 2>&1; then return 0; fi
     if ! systemctl is-active --quiet "$APP"; then
       journalctl -u "$APP" -n 80 --no-pager >&2 || true
@@ -204,25 +206,49 @@ PY
   rm -f "$response"
   return "$rc"
 }
-download_binary(){
-  local asset sha tmp found
+download_binary(){ # leaves the verified binary at $BIN.new
+  local asset sha tmp
   case "$(uname -m)" in
-    x86_64|amd64) asset="flaresolverr-go_0.11.1_linux_amd64.tar.gz"; sha="$SHA_AMD64" ;;
-    aarch64|arm64) asset="flaresolverr-go_0.11.1_linux_arm64.tar.gz"; sha="$SHA_ARM64" ;;
+    x86_64|amd64) asset="flaresolverr-go_${VERSION#v}_linux_amd64"; sha="$SHA_AMD64" ;;
+    aarch64|arm64) asset="flaresolverr-go_${VERSION#v}_linux_arm64"; sha="$SHA_ARM64" ;;
     *) die "Unsupported CPU architecture: $(uname -m)" ;;
   esac
   tmp="$(mktemp -d)"
-  curl -fL --retry 3 --connect-timeout 20 \
-    "https://github.com/Rorqualx/flaresolverr-go/releases/download/$VERSION/$asset" \
-    -o "$tmp/$asset"
+  curl -fL --retry 3 --connect-timeout 20 "$RELEASE_URL/$asset" -o "$tmp/$asset"
   echo "$sha  $tmp/$asset" | sha256sum -c -
-  mkdir "$tmp/unpack"
-  tar -xzf "$tmp/$asset" -C "$tmp/unpack"
-  found="$(find "$tmp/unpack" -type f -name flaresolverr -print -quit)"
-  [[ -n "$found" ]] || { rm -rf "$tmp"; die "Release archive did not contain flaresolverr."; }
-  install -m 0755 "$found" "$BIN.new"
-  mv -f "$BIN.new" "$BIN"
+  install -m 0755 "$tmp/$asset" "$BIN.new"
   rm -rf "$tmp"
+}
+wait_idle(){ # SECONDS: returns once no request is running (seen twice in a row), or 1 if still busy
+  local end=$((SECONDS + $1)) seen=0 health
+  while :; do
+    health="$(curl -fsS --max-time 4 http://127.0.0.1:8191/health)" || return 0 # already down: nothing to interrupt
+    if python3 -c 'import json,sys; p=json.load(sys.stdin)["pool"]; sys.exit(p["available"] < p.get("size", 1))' <<<"$health"; then
+      seen=$((seen + 1))
+      (( seen >= 2 )) && return 0
+    else
+      seen=0
+    fi
+    (( SECONDS < end )) || return 1
+    sleep 0.5
+  done
+}
+backup_node(){ # sets BACKUP; keeps the newest five
+  BACKUP="$BACKUPS/$(date +%Y%m%d-%H%M%S)-${FS_VERSION#v}"
+  install -d -m 0700 "$BACKUPS" "$BACKUP"
+  cp -a "$BIN" "$BACKUP/$APP"
+  cp -a "$CONFIG" "$ENVFILE" "$UNIT" "$NGINX_CONF" "$CTL" "$BACKUP/"
+  echo "${FS_VERSION#v}" > "$BACKUP/VERSION"
+  (cd "$BACKUP" && sha256sum "$APP" VERSION > SHA256SUMS)
+  ls -1d "$BACKUPS"/*/ | head -n -5 | xargs -r rm -rf --
+}
+restore_binary(){ # DIR
+  (cd "$1" && sha256sum -c --quiet SHA256SUMS) || die "Backup $1 is damaged."
+  install -m 0755 "$1/$APP" "$BIN.new" || return 1
+  wait_idle "${FS_IDLE_WAIT:-45}" || true
+  mv -f "$BIN.new" "$BIN" &&
+    sed -i "s/^FS_VERSION=.*/FS_VERSION=v$(<"$1/VERSION")/" "$CONFIG" &&
+    systemctl restart "$APP" && wait_internal_health
 }
 cmd="${1:-help}"
 shift || true
@@ -241,7 +267,9 @@ Commands:
   set-credentials [NEW_USER]     Change API username/password
   set-port PORT                  Change public port (49152-65535)
   set-pool <1-16|auto>           Pin browser pool size in node.conf (or reset to auto) and apply tuning
-  update                         Refresh scripts, update the pinned binary and apply tuning
+  update                         Refresh scripts, back up, install the pinned binary; keeps the node's settings
+  rollback [BACKUP_DIR]          Restore the binary of the latest (or given) backup in /var/backups/flaresolverr-go
+  wait-idle [SECONDS]            Wait until no request is running (default 45)
   apply-tuning                   Apply latest env/cgroup tuning; install/enable watchdog and control daemon
   refresh-scripts                Refresh local installer and manager scripts
   uninstall                      Remove FlareSolverr-Go only
@@ -363,18 +391,39 @@ EOF
     fi
     echo "Updating FlareSolverr-Go to pinned $VERSION..."
     download_binary
+    BACKUP=""
+    if [[ -e "$BIN" ]] && ! cmp -s "$BIN.new" "$BIN"; then backup_node; fi
+    wait_idle "${FS_IDLE_WAIT:-45}" || echo "Still busy after waiting; restarting anyway."
+    mv -f "$BIN.new" "$BIN"
     sed -i "s/^FS_VERSION=.*/FS_VERSION=$VERSION/" "$CONFIG"
-    FS_FORCE_RESTART=1 exec "$MANAGER" apply-tuning
+    # The control daemon stops an update after 180 s; a version that hangs must be rolled back before that.
+    if ! FS_HEALTH_WAIT=60 FS_FORCE_RESTART=1 FS_KEEP_CONFIG=1 "$MANAGER" apply-tuning; then
+      [[ -n "$BACKUP" ]] || die "Update failed."
+      restore_binary "$BACKUP" || die "Update failed and the previous version did not become healthy. Inspect journalctl."
+      die "Update failed; restored the previous version from $BACKUP."
+    fi
+    ;;
+  rollback)
+    root; load
+    dir="${1:-$(ls -1d "$BACKUPS"/*/ 2>/dev/null | tail -1)}"
+    [[ -n "$dir" ]] || die "No backup found in $BACKUPS."
+    restore_binary "${dir%/}" || die "Service did not become healthy. Inspect journalctl."
+    echo "Restored FlareSolverr-Go $(<"${dir%/}/VERSION") from ${dir%/}."
+    ;;
+  wait-idle)
+    wait_idle "${1:-45}"
     ;;
   apply-tuning)
     root; load
     compute_tuning
     changed="${FS_FORCE_RESTART:-0}"
+    keep="${FS_KEEP_CONFIG:-0}" # set by update: add missing settings, never change existing ones
     for kv in HEADLESS=true EGRESS_GUARD=true ALLOW_LOCAL_PROXIES=true BROWSER_POOL_SIZE="$FS_TUNE_POOL" \
               MAX_MEMORY_MB="$FS_TUNE_MAXMEM_MB" MAX_SESSIONS="$FS_TUNE_POOL" \
               MAX_TIMEOUT=90s RATE_LIMIT_ENABLED=false; do
       grep -Fqx "$kv" "$ENVFILE" && continue
       if grep -q "^${kv%%=*}=" "$ENVFILE"; then
+        (( keep )) && continue
         sed -i "s/^${kv%%=*}=.*/$kv/" "$ENVFILE"
       else
         printf '%s\n' "$kv" >> "$ENVFILE"
@@ -395,13 +444,14 @@ EOF
     for kv in TasksMax="$FS_TUNE_TASKS_MAX" MemoryMax="${FS_TUNE_MEMMAX_MB}M"; do
       grep -Fqx "$kv" <<<"$service" && continue
       if grep -q "^${kv%%=*}=" <<<"$service"; then
+        (( keep )) && continue
         sed -i "/^\[Service\]$/,/^\[/s/^${kv%%=*}=.*/$kv/" "$UNIT"
       else
         sed -i "/^\[Service\]$/a $kv" "$UNIT"
       fi
       changed=1
     done
-    if grep -Eq '^(MemoryHigh|CPUQuota)=' "$UNIT"; then
+    if (( ! keep )) && grep -Eq '^(MemoryHigh|CPUQuota)=' "$UNIT"; then
       sed -i -E '/^(MemoryHigh|CPUQuota)=/d' "$UNIT"
       changed=1
     fi
@@ -1038,7 +1088,7 @@ EOF
     # POST /_node/update runs in the control daemon's cgroup. Let it reply before restarting.
     if (( ctl_pending )); then
       systemd-run --quiet --collect --on-active=45s --timer-property=AccuracySec=1s \
-        /bin/sh -c 'systemctl restart flaresolverr-go-ctl.service && rm -f "$1" && exec "$2" apply-tuning' _ "$CTL_PENDING" "$MANAGER"
+        /bin/sh -c '"$2" wait-idle 60; systemctl restart flaresolverr-go-ctl.service && rm -f "$1" && exec env FS_KEEP_CONFIG="$3" "$2" apply-tuning' _ "$CTL_PENDING" "$MANAGER" "$keep"
     fi
     echo "Tuning applied; watchdog timer and control daemon enabled."
     ;;

@@ -1,0 +1,442 @@
+diff --git a/README.md b/README.md
+index 21861f8..31b6cd9 100644
+--- a/README.md
++++ b/README.md
+@@ -194,7 +194,9 @@ curl -X POST http://localhost:8191/v1 \
+ | `returnOnlyCookies` | bool | No | Return only cookies, not HTML |
+ | `returnScreenshot` | bool | No | Return base64 PNG screenshot |
+ | `disableMedia` | bool | No | Block images, CSS, fonts to speed up loading |
+-| `waitInSeconds` | int | No | Wait N seconds before returning response |
++| `waitInSeconds` | int | No | Wait N seconds, then read the page (HTML, status, headers, cookies) and return the response |
++| `waitForSelector` | string | No | Wait until this CSS selector matches, following any navigation, before reading the page and running `executeJs`. The page is returned either way; see `waitForSelectorMatched` |
++| `waitForSelectorTimeout` | int | No | Longest wait for `waitForSelector` in ms (default: 10000, max: 60000, within `maxTimeout`) |
+ | `contentType` | string | No | POST content type: `application/json` or `application/x-www-form-urlencoded` |
+ | `headers` | object | No | Custom HTTP headers (max 50) |
+ | `tabsTillVerify` | int | No | Tab presses for Turnstile keyboard navigation (0-50) |
+@@ -356,6 +358,7 @@ The `fingerprint` field is still accepted, so existing clients keep working, but
+ | `cookieError` | string | Error message if cookies could not be retrieved (optional) |
+ | `responseEncoding` | string | `"base64"` when `download=true` (optional) |
+ | `executeJsResult` | string | Result of `executeJs` custom JavaScript (optional) |
++| `waitForSelectorMatched` | bool | Whether `waitForSelector` matched in time (only when it was used) |
+ | `browserVersion` | string | Chrome major version for TLS profile matching (optional) |
+ | `rateLimited` | bool | `true` if rate limiting detected (optional) |
+ | `suggestedDelayMs` | int | Recommended delay before retry in ms (optional) |
+diff --git a/internal/handlers/handlers.go b/internal/handlers/handlers.go
+index 661eca5..afc9044 100644
+--- a/internal/handlers/handlers.go
++++ b/internal/handlers/handlers.go
+@@ -890,6 +890,8 @@ func (h *Handler) handleRequest(w http.ResponseWriter, ctx context.Context, req
+ 		Screenshot:         req.ReturnScreenshot,
+ 		DisableMedia:       req.DisableMedia || h.config.DisableMedia, // Per-request or global DISABLE_MEDIA env
+ 		WaitInSeconds:      waitInSeconds,
++		WaitForSelector:    req.WaitForSelector,
++		SelectorTimeout:    time.Duration(req.WaitForSelectorTimeout) * time.Millisecond,
+ 		ExpectedIP:         expectedIP,     // DNS pinning: verify response URL resolves to same IP (nil = pinning off)
+ 		TabsTillVerify:     tabsTillVerify, // Number of Tab presses for Turnstile keyboard navigation
+ 		Download:           req.Download,
+@@ -948,6 +950,15 @@ func (h *Handler) handleRequest(w http.ResponseWriter, ctx context.Context, req
+ 			opts.Language = sess.Language
+ 		}
+ 
++		// If the solve fails because the session's browser is gone, drop the
++		// session so that the client can create it again. Deferred before the
++		// lock and the page reference are taken, so it runs after both are released.
++		defer func() {
++			if solveErr != nil {
++				h.sessions.DiscardIfDead(sess)
++			}
++		}()
++
+ 		// Acquire operation lock to prevent concurrent operations on the same session
+ 		// This prevents page state corruption from concurrent navigation/actions.
+ 		// The wait counts against this request's own timeout: a request queued
+@@ -1318,6 +1329,8 @@ func (h *Handler) writeSuccess(w http.ResponseWriter, result *solver.Result, coo
+ 		solution.ExecuteJsResult = &result.ExecuteJsResult
+ 	}
+ 
++	solution.WaitForSelectorMatched = result.SelectorMatched
++
+ 	// Detect rate limiting in the response
+ 	rateLimitInfo := ratelimit.Detect(result.StatusCode, result.HTML)
+ 	if rateLimitInfo.Detected {
+diff --git a/internal/session/hosted_test.go b/internal/session/hosted_test.go
+index a43c25a..3a4f1d2 100644
+--- a/internal/session/hosted_test.go
++++ b/internal/session/hosted_test.go
+@@ -138,3 +138,46 @@ func TestHostedSessionsHaveSeparateCookies(t *testing.T) {
+ 		t.Errorf("session B can read session A's cookie: %q", got)
+ 	}
+ }
++
++// TestDiscardIfDead verifies that a crashed session browser frees the session
++// IDs and the session limit, and that a healthy session is left alone.
++func TestDiscardIfDead(t *testing.T) {
++	_, manager := newPoolAndManager(t)
++	manager.config.MaxSessions = 2
++	ctx := context.Background()
++
++	first, err := manager.CreateIsolated(ctx, "dead-a", 0, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := manager.CreateIsolated(ctx, "dead-b", 0, nil); err != nil {
++		t.Fatal(err)
++	}
++
++	if manager.DiscardIfDead(first) || manager.Count() != 2 {
++		t.Fatalf("healthy session discarded, %d sessions left", manager.Count())
++	}
++
++	host, _ := hostState(manager)
++	if err := host.Close(); err != nil {
++		t.Fatalf("close session browser: %v", err)
++	}
++	// Close returns once the browser accepts the request, not when it has exited
++	for deadline := time.Now().Add(10 * time.Second); hostAlive(host) && time.Now().Before(deadline); {
++		time.Sleep(20 * time.Millisecond)
++	}
++	if !manager.DiscardIfDead(first) {
++		t.Fatal("dead session browser not detected")
++	}
++	if n := manager.Count(); n != 0 {
++		t.Fatalf("%d sessions left on a dead browser", n)
++	}
++
++	again, err := manager.CreateIsolated(ctx, "dead-a", 0, nil)
++	if err != nil {
++		t.Fatalf("session ID not usable after its browser died: %v", err)
++	}
++	if again.Browser == nil || !hostAlive(again.Browser) {
++		t.Fatal("re-created session has no working browser")
++	}
++}
+diff --git a/internal/session/session.go b/internal/session/session.go
+index 661ccbf..6c34905 100644
+--- a/internal/session/session.go
++++ b/internal/session/session.go
+@@ -383,6 +383,36 @@ func (m *Manager) Destroy(id string) error {
+ 	return nil
+ }
+ 
++// DiscardIfDead destroys session if its browser no longer answers, along with
++// every other session on the same browser. Without this a session whose browser
++// crashed could not be recovered: each failed request refreshed its last-used
++// time, so it never expired, while its ID and its place under the session limit
++// stayed taken. It reports whether the browser was dead.
++//
++// The caller must not hold the session's operation slot or a page reference.
++func (m *Manager) DiscardIfDead(session *Session) bool {
++	if session.closing.Load() || session.Browser == nil || hostAlive(session.Browser) {
++		return false
++	}
++
++	m.mu.RLock()
++	var dead []string
++	for id, other := range m.sessions {
++		if other == session || (session.host != nil && other.host == session.host) {
++			dead = append(dead, id)
++		}
++	}
++	m.mu.RUnlock()
++
++	for _, id := range dead {
++		log.Warn().Str("session_id", id).Msg("Session browser is not responding, discarding the session")
++		if err := m.Destroy(id); err != nil {
++			log.Debug().Err(err).Str("session_id", id).Msg("Dead session is already being destroyed or still in use")
++		}
++	}
++	return true
++}
++
+ // teardown closes a session's page and hands its browser back: dedicated
+ // browsers are cleaned up, pooled ones released. The caller must have won the
+ // session's closing flag and removed it from the map, so teardown runs exactly
+diff --git a/internal/solver/solver.go b/internal/solver/solver.go
+index c30a0dd..431b243 100644
+--- a/internal/solver/solver.go
++++ b/internal/solver/solver.go
+@@ -63,6 +63,7 @@ type Result struct {
+ 	ResponseHeaders  map[string]string // Headers from the final navigation response
+ 	ResponseEncoding string            // "base64" when download mode, empty for HTML
+ 	ExecuteJsResult  string            // Result of custom JS execution
++	SelectorMatched  *bool             // Whether WaitForSelector matched (nil when it was not used)
+ }
+ 
+ // SolveOptions contains options for a solve request.
+@@ -115,6 +116,13 @@ type SolveOptions struct {
+ 	// WARNING: Do not enable in production - this disables SSRF protection.
+ 	SkipResponseValidation bool
+ 
++	// WaitForSelector delays reading the page until this CSS selector matches,
++	// so that a page which forwards the browser to its real content is not
++	// returned in place of that content. Empty disables the wait.
++	WaitForSelector string
++	// SelectorTimeout bounds that wait (0 = defaultSelectorTimeout).
++	SelectorTimeout time.Duration
++
+ 	// external is this request's allowance of external captcha solves. It is
+ 	// resolved once, on first use by the goroutine running the solve, so every
+ 	// pass of the solve loop draws on one budget. A copy of these options made
+@@ -617,13 +625,14 @@ func (s *Solver) Solve(ctx context.Context, opts *SolveOptions) (result *Result,
+ 		}
+ 
+ 		// Main solve loop with DNS pinning
+-		result, err = s.solveLoop(solveCtx, page, s.newSolveParams(opts, networkCapture, knownClearance))
++		params := s.newSolveParams(opts, networkCapture, knownClearance)
++		result, err = s.solveLoop(solveCtx, page, params)
+ 		if err != nil {
+ 			return nil, fmt.Errorf("solve loop failed for %s: %w", opts.URL, err)
+ 		}
+ 
+ 		// Post-solve processing, shared with the GET and session paths
+-		s.applyPostSolveProcessing(solveCtx, page, opts, result)
++		s.applyPostSolveProcessing(solveCtx, page, opts, params, result)
+ 		return result, nil
+ 	}
+ 
+@@ -823,20 +832,28 @@ func (s *Solver) Solve(ctx context.Context, opts *SolveOptions) (result *Result,
+ 	}
+ 
+ 	// Post-solve processing: download re-fetch, custom JS, waitInSeconds.
+-	s.applyPostSolveProcessing(solveCtx, page, opts, result)
++	s.applyPostSolveProcessing(solveCtx, page, opts, params, result)
+ 
+ 	return result, nil
+ }
+ 
+ // applyPostSolveProcessing runs the post-solve steps shared by Solve and
+ // SolveWithPage so the session and non-session paths stay in sync:
+-// download-mode re-fetch, custom JS execution (executeJs), and the optional
+-// waitInSeconds delay with a cookie re-fetch afterward.
+-func (s *Solver) applyPostSolveProcessing(ctx context.Context, page *rod.Page, opts *SolveOptions, result *Result) {
++// the optional waitForSelector wait, download-mode re-fetch, custom JS execution
++// (executeJs), and the optional waitInSeconds delay. Both waits read the page
++// again afterward.
++func (s *Solver) applyPostSolveProcessing(ctx context.Context, page *rod.Page, opts *SolveOptions, sp solveParams, result *Result) {
+ 	if result == nil {
+ 		return
+ 	}
+ 
++	// Before download and executeJs, so that both run on the awaited page
++	if opts.WaitForSelector != "" {
++		matched := waitForSelector(ctx, page, opts.WaitForSelector, opts.SelectorTimeout)
++		s.refreshResult(ctx, page, sp, result)
++		result.SelectorMatched = &matched
++	}
++
+ 	// Download mode: re-fetch the URL via Fetch API and return base64
+ 	if opts.Download {
+ 		log.Info().Str("url", security.RedactURL(opts.URL)).Msg("Download mode: fetching URL as binary via Fetch API")
+@@ -897,6 +914,12 @@ func (s *Solver) applyPostSolveProcessing(ctx context.Context, page *rod.Page, o
+ 			log.Warn().Msg("Wait interrupted by context cancellation")
+ 		}
+ 
++		// Read the page again: it may have changed or navigated during the delay.
++		// A download's result is not the page, so only its cookies are refreshed.
++		if !opts.Download && s.refreshResult(ctx, page, sp, result) {
++			return
++		}
++
+ 		// Re-fetch cookies after wait — JavaScript may set cookies during the delay
+ 		// (fixes Python FlareSolverr issue #1652, PR #1692)
+ 		freshCookies, err := proto.NetworkGetAllCookies{}.Call(page)
+@@ -907,6 +930,75 @@ func (s *Solver) applyPostSolveProcessing(ctx context.Context, page *rod.Page, o
+ 	}
+ }
+ 
++const (
++	// defaultSelectorTimeout bounds waitForSelector when the request sets no
++	// limit. It is well below the usual request timeout, so a page that never
++	// matches does not hold a pooled browser for all of it.
++	defaultSelectorTimeout = 10 * time.Second
++
++	// selectorPollInterval is the delay between two waitForSelector checks.
++	selectorPollInterval = 200 * time.Millisecond
++
++	// refreshTimeout bounds reading the page again after a wait. The read has a
++	// budget of its own because the wait may have used up the request's.
++	refreshTimeout = 5 * time.Second
++)
++
++// waitForSelector waits until the current document is parsed and selector
++// matches in it, following any navigation the page performs meanwhile. It
++// returns false when timeout (0 = defaultSelectorTimeout) or ctx ends first, or
++// the selector is not valid CSS.
++func waitForSelector(ctx context.Context, page *rod.Page, selector string, timeout time.Duration) bool {
++	if timeout <= 0 {
++		timeout = defaultSelectorTimeout
++	}
++	ctx, cancel := context.WithTimeout(ctx, timeout)
++	defer cancel()
++	page = page.Context(ctx)
++
++	for {
++		res, err := page.Eval(`s => document.readyState !== 'loading' && document.querySelector(s) !== null`, selector)
++		if err == nil && res.Value.Bool() {
++			return true
++		}
++		if err != nil {
++			if strings.Contains(err.Error(), "is not a valid selector") {
++				log.Warn().Str("selector", selector).Msg("waitForSelector is not a valid CSS selector")
++				return false
++			}
++			// Expected while the page is navigating: its JS context is gone
++			log.Debug().Err(err).Msg("waitForSelector check failed, retrying")
++		}
++		if !sleepWithContext(ctx, selectorPollInterval) {
++			log.Debug().Str("selector", selector).Msg("waitForSelector did not match in time")
++			return false
++		}
++	}
++}
++
++// refreshResult replaces what result says about the page (HTML, URL, status,
++// headers, cookies, storage, screenshot) with the page's current state. When
++// the page cannot be read, or its URL fails validation, result is left as it
++// was and refreshResult returns false.
++func (s *Solver) refreshResult(ctx context.Context, page *rod.Page, sp solveParams, result *Result) bool {
++	if errors.Is(ctx.Err(), context.Canceled) {
++		return false // the caller is gone
++	}
++	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
++	defer cancel()
++
++	sp.cookieExtractDelay = 0 // already applied to the first read
++	fresh, err := s.buildResult(ctx, page, sp)
++	if err != nil {
++		log.Warn().Err(err).Msg("Failed to read the page again after waiting, keeping the earlier result")
++		return false
++	}
++	fresh.ExecuteJsResult = result.ExecuteJsResult
++	fresh.SelectorMatched = result.SelectorMatched
++	*result = *fresh
++	return true
++}
++
+ // solveHCaptchaExternal buys an hCaptcha solution through the request's external
+ // solver, which injects the token (escaped) into the page. It shares the
+ // request's budget with solveTurnstileExternal.
+@@ -3360,7 +3452,8 @@ func (s *Solver) SolveWithPage(ctx context.Context, page *rod.Page, opts *SolveO
+ 	}
+ 
+ 	// Solve with DNS pinning
+-	result, err := s.solveLoop(solveCtx, page, s.newSolveParams(opts, networkCapture, knownClearance))
++	params := s.newSolveParams(opts, networkCapture, knownClearance)
++	result, err := s.solveLoop(solveCtx, page, params)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("solve loop failed for %s: %w", opts.URL, err)
+ 	}
+@@ -3368,7 +3461,7 @@ func (s *Solver) SolveWithPage(ctx context.Context, page *rod.Page, opts *SolveO
+ 	// Post-solve processing: download re-fetch, custom JS, waitInSeconds.
+ 	// Shared with the non-session Solve path so executeJs/download/cookie
+ 	// re-fetch behave identically whether or not a session is active.
+-	s.applyPostSolveProcessing(solveCtx, page, opts, result)
++	s.applyPostSolveProcessing(solveCtx, page, opts, params, result)
+ 
+ 	return result, nil
+ }
+diff --git a/internal/types/api.go b/internal/types/api.go
+index 63421f5..26ae7e3 100644
+--- a/internal/types/api.go
++++ b/internal/types/api.go
+@@ -28,6 +28,8 @@ const (
+ 	MaxTabsTillVerify      = 50
+ 	MaxSessionTTLMinutes   = 1440 // 24 hours
+ 	MaxCookieExtractDelay  = 30   // 30 seconds
++	MaxWaitSelectorLength  = 1024
++	MaxWaitSelectorTimeout = 60000 // milliseconds
+ )
+ 
+ // Request represents an incoming API request.
+@@ -59,6 +61,11 @@ type Request struct {
+ 	CookieExtractDelay int                `json:"cookieExtractDelay,omitempty"` // Seconds to wait before extracting cookies (0-30)
+ 	BrowserFlags       *BrowserFlags      `json:"browserFlags,omitempty"`       // Per-session Chrome flag overrides (sessions.create only)
+ 	Fingerprint        *FingerprintConfig `json:"fingerprint,omitempty"`        // Only overrides.timezone is honored; see FingerprintConfig
++
++	// WaitForSelector delays reading the page until this CSS selector matches,
++	// for at most WaitForSelectorTimeout milliseconds (0 = 10000).
++	WaitForSelector        string `json:"waitForSelector,omitempty"`
++	WaitForSelectorTimeout int    `json:"waitForSelectorTimeout,omitempty"`
+ }
+ 
+ // Validate validates the request and returns an error if invalid.
+@@ -178,6 +185,17 @@ func (r *Request) Validate() error {
+ 		return fmt.Errorf("waitInSeconds exceeds maximum of %d", MaxWaitSeconds)
+ 	}
+ 
++	// Validate waitForSelector and its timeout
++	if len(r.WaitForSelector) > MaxWaitSelectorLength {
++		return fmt.Errorf("waitForSelector exceeds maximum length of %d", MaxWaitSelectorLength)
++	}
++	if r.WaitForSelectorTimeout < 0 {
++		return fmt.Errorf("waitForSelectorTimeout cannot be negative")
++	}
++	if r.WaitForSelectorTimeout > MaxWaitSelectorTimeout {
++		return fmt.Errorf("waitForSelectorTimeout exceeds maximum of %d", MaxWaitSelectorTimeout)
++	}
++
+ 	// Validate tabsTillVerify bounds
+ 	if r.TabsTillVerify < 0 {
+ 		return fmt.Errorf("tabsTillVerify cannot be negative")
+@@ -325,6 +343,9 @@ type Solution struct {
+ 	// Custom JS result
+ 	ExecuteJsResult *string `json:"executeJsResult,omitempty"` // Result of executeJs if provided
+ 
++	// WaitForSelectorMatched is set only when the request used waitForSelector.
++	WaitForSelectorMatched *bool `json:"waitForSelectorMatched,omitempty"`
++
+ 	// Response metadata (omitted when not applicable)
+ 	ResponseEncoding  string  `json:"responseEncoding,omitempty"`  // "base64" when download=true, empty for HTML
+ 	ResponseTruncated *bool   `json:"responseTruncated,omitempty"` // true if HTML response was truncated due to size limit
+diff --git a/internal/types/wait_selector_test.go b/internal/types/wait_selector_test.go
+new file mode 100644
+index 0000000..bc91f1d
+--- /dev/null
++++ b/internal/types/wait_selector_test.go
+@@ -0,0 +1,46 @@
++package types
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++)
++
++func TestValidateWaitForSelector(t *testing.T) {
++	tests := []struct {
++		name, body, wantErr string
++	}{
++		{"absent", `{"cmd":"request.get","url":"http://example.com"}`, ""},
++		{"selector only", `{"cmd":"request.get","url":"http://example.com","waitForSelector":"#main"}`, ""},
++		{"with timeout", `{"cmd":"request.get","url":"http://example.com","waitForSelector":"#main","waitForSelectorTimeout":60000}`, ""},
++		{"negative timeout", `{"cmd":"request.get","url":"http://example.com","waitForSelectorTimeout":-1}`, "cannot be negative"},
++		{"timeout too long", `{"cmd":"request.get","url":"http://example.com","waitForSelectorTimeout":60001}`, "exceeds maximum"},
++		{"selector too long", `{"cmd":"request.get","url":"http://example.com","waitForSelector":"` + strings.Repeat("a", MaxWaitSelectorLength+1) + `"}`, "exceeds maximum length"},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			var r Request
++			if err := json.Unmarshal([]byte(tt.body), &r); err != nil {
++				t.Fatal(err)
++			}
++			err := r.Validate()
++			if tt.wantErr == "" && err != nil {
++				t.Fatalf("unexpected error: %v", err)
++			}
++			if tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
++				t.Fatalf("got %v, want an error containing %q", err, tt.wantErr)
++			}
++		})
++	}
++}
++
++// Clients that do not use waitForSelector must see an unchanged response.
++func TestSolutionOmitsSelectorMatchWhenUnused(t *testing.T) {
++	out, err := json.Marshal(Solution{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if strings.Contains(string(out), "waitForSelector") {
++		t.Fatalf("unused field present in response: %s", out)
++	}
++}

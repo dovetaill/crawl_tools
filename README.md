@@ -527,6 +527,7 @@ sudo flaresolverr-go.sh test-target 'https://czbooks.net/n/s6kfa8/s6og98fd?chapt
 sudo flaresolverr-go.sh set-port 53821
 sudo flaresolverr-go.sh set-credentials
 sudo flaresolverr-go.sh update
+sudo flaresolverr-go.sh rollback
 sudo flaresolverr-go.sh apply-tuning
 sudo flaresolverr-go.sh refresh-scripts
 sudo flaresolverr-go.sh uninstall
@@ -537,7 +538,8 @@ sudo flaresolverr-go.sh uninstall
 - 测试输出客户端耗时、求解器耗时、目标 HTTP 状态和 Cookie 名称，不输出 Cookie 值。
 - `set-port`：修改 Nginx 公网监听端口；需要同步调整系统防火墙和云安全组。
 - `set-credentials`：交互式修改用户名/密码，密码不回显。
-- `update`：自动先执行 `refresh-scripts` 拉取最新脚本，再下载校验固定版本上游二进制并串联 `apply-tuning` 完成单次平滑重启与硬件参数收敛。
+- `update`（后台面板的节点更新即执行此命令）：先执行 `refresh-scripts` 拉取最新脚本，下载并校验固定版本二进制，备份当前版本，最多等待 45 秒直到没有进行中的请求，再替换并重启一次；启动失败自动恢复备份。只补充缺失的配置项，不改动节点已有的浏览器池、内存等设置。
+- `rollback [备份目录]`：恢复最近一次（或指定）备份的二进制，备份位于 `/var/backups/flaresolverr-go/`，保留最近 5 份。
 - `apply-tuning`：按当前机器硬件重新计算并收敛环境配置、真实浏览器二进制路径、systemd 资源参数、自愈看门狗与 `/_node/*` 本地控制守护进程（当控制面脚本变更且处于运行态时通过 `systemd-run` 延迟异步重启，避免远程 `POST /_node/update` 自杀断连）。
 - `refresh-scripts`：刷新本地安装器和管理脚本。
 - `uninstall`：只删除 FlareSolverr-Go 自身文件、服务和 Nginx 配置；保留 Nginx、Chromium、Xvfb 软件包及其他站点。
@@ -552,3 +554,19 @@ sudo ss -lntp | grep -E '8191|52783'
 ```
 
 若挑战失败，先使用 `test-target` 在单任务状态下复现；不要仅通过无限增加 HTTP 客户端超时来判断求解成功。检查服务日志、目标 HTTP 状态、出口 IP 和目标站的挑战类型。
+
+### 13.7 发布版本
+
+安装、更新与重装都使用同一个发布版本：`install_flaresolverr_go.sh` 中的 `FS_RELEASE` 与 SHA256（`manage_flaresolverr_go.sh` 保持一致，由测试校验），二进制来自本仓库的 GitHub Release `flaresolverr-go-<版本>`。当前为 `v0.11.1-p1`，即上游 `v0.11.1` 加 `patches/flaresolverr-go/v0.11.1-p1.patch`，默认请求的行为与响应字段与原版一致：
+
+- `waitInSeconds`：等待结束后重新读取页面，HTML、状态码、响应头与 Cookie 保持同一时刻（原版只刷新 Cookie）。
+- `waitForSelector` / `waitForSelectorTimeout`（可选参数，毫秒，默认 10000）：等到 CSS 选择器命中后再读取页面并执行 `executeJs`，期间跟随页面自身的跳转；超时仍返回当前页面，并以 `solution.waitForSelectorMatched=false` 标明。
+- 会话所在浏览器崩溃后，自动清除失效会话并释放 `MAX_SESSIONS` 名额，客户端可用同一 ID 重新创建。
+
+会话会额外启动一个浏览器进程（实测约多占 190MB），`1G` 内存节点不建议使用 `sessions.create`。
+
+发布新版本：
+
+1. 更新补丁，并修改两个脚本中的版本号；运行 `bash build_flaresolverr_go.sh dist`（可复现构建，会校验上游提交、打补丁、测试并构建 amd64 / arm64），把输出的 SHA256 写入两个脚本后再次运行，直至通过。
+2. 提交后推送标签 `flaresolverr-go-<版本>`，GitHub Actions 重新构建，校验和一致才会发布。
+3. 在单个节点验证后，再把提交推送到 `master`：从此新安装与所有节点的更新都使用该版本。

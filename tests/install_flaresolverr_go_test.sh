@@ -38,15 +38,22 @@ grep -q 'refresh-scripts' <<<"$MANAGE_HELP"
 grep -q 'apply-tuning' <<<"$MANAGE_HELP"
 ! grep -qi 'obscura' "$ROOT/install_flaresolverr_go.sh"
 ! grep -qi 'obscura' "$ROOT/manage_flaresolverr_go.sh"
-# Regression: the distribution VERSION must not overwrite the upstream release.
-grep -q '^FS_RELEASE="v0.11.1"$' "$ROOT/install_flaresolverr_go.sh"
-grep -Fq '/releases/download/$FS_RELEASE/$ASSET' "$ROOT/install_flaresolverr_go.sh"
+# One release everywhere: installer, manager, patch and build script agree on version and checksums.
+FS_RELEASE="$(sed -n 's/^FS_RELEASE="\(v[0-9.]*-p[0-9]*\)"$/\1/p' "$ROOT/install_flaresolverr_go.sh")"
+[[ -n "$FS_RELEASE" ]]
+grep -q "^VERSION=\"$FS_RELEASE\" " "$ROOT/manage_flaresolverr_go.sh"
+pins(){ grep -E '^SHA_(AMD64|ARM64)="[0-9a-f]{64}"$' "$1"; }
+[[ "$(pins "$ROOT/install_flaresolverr_go.sh" | wc -l)" == 2 ]]
+[[ "$(pins "$ROOT/install_flaresolverr_go.sh")" == "$(pins "$ROOT/manage_flaresolverr_go.sh")" ]]
+[[ -s "$ROOT/patches/flaresolverr-go/$FS_RELEASE.patch" ]]
+bash -n "$ROOT/build_flaresolverr_go.sh"
+for f in install_flaresolverr_go.sh manage_flaresolverr_go.sh; do
+  grep -Fq 'https://github.com/dovetaill/crawl_tools/releases/download/flaresolverr-go-$' "$ROOT/$f"
+  ! grep -Fq 'Rorqualx/flaresolverr-go/releases' "$ROOT/$f" || exit 1
+done
+# Regression: the distribution VERSION from /etc/os-release must not overwrite our release.
 grep -Fxq 'FS_VERSION=$FS_RELEASE' "$ROOT/install_flaresolverr_go.sh"
-(
-  eval "$(grep '^FS_RELEASE=' "$ROOT/install_flaresolverr_go.sh")"
-  VERSION="13 (trixie)"
-  [[ "$FS_RELEASE" == "v0.11.1" ]]
-)
+! grep -Eq '^VERSION=' "$ROOT/install_flaresolverr_go.sh" || exit 1
 
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
@@ -132,7 +139,7 @@ case "$2" in
   */manage_flaresolverr_go.sh)
     # Serve a new pin with a stubbed binary download.
     sed -e 's/^VERSION=.*/VERSION="vTest"/' \
-        -e '/^download_binary(){/,/^}/c download_binary(){ echo "download $VERSION" >> "$STUB_LOG"; }' "$T/MANAGER" > "$4"
+        -e '/^download_binary(){ #/,/^}/c download_binary(){ echo "download $VERSION" >> "$STUB_LOG"; echo "binary $VERSION" > "$BIN.new"; }' "$T/MANAGER" > "$4"
     exit ;;
 esac
 [[ -n "$STUB_HEALTH" ]] || exit 7
@@ -249,7 +256,7 @@ EOF
   ! grep -Eq '^(CPUQuota|MemoryHigh)=' "$T/UNIT" || exit 1
   [[ -e "$T/CTL_PENDING" ]]
   ! grep -q '^PROXY_URL=' "$T/ENVFILE" || exit 1
-  deferred="systemd-run --quiet --collect --on-active=45s --timer-property=AccuracySec=1s /bin/sh -c systemctl restart flaresolverr-go-ctl.service && rm -f \"\$1\" && exec \"\$2\" apply-tuning _ $T/CTL_PENDING $T/MANAGER"
+  deferred="systemd-run --quiet --collect --on-active=45s --timer-property=AccuracySec=1s /bin/sh -c \"\$2\" wait-idle 60; systemctl restart flaresolverr-go-ctl.service && rm -f \"\$1\" && exec env FS_KEEP_CONFIG=\"\$3\" \"\$2\" apply-tuning _ $T/CTL_PENDING $T/MANAGER 0"
   diff -u - "$STUB_LOG" <<EOF
 systemctl daemon-reload
 systemctl enable --now flaresolverr-go-watchdog.timer
@@ -324,13 +331,44 @@ EOF
   grep -Fqx 'MAX_SESSIONS=2' "$T/ENVFILE"
   grep -Fqx 'TasksMax=1536' "$T/UNIT"
 
-  # An update forces exactly one restart.
+  # An update backs up, waits for an idle pool, restarts once and keeps settings the node already has.
+  echo 'binary v0.10.0' > "$T/BIN"
+  sed -i 's/^BROWSER_POOL_SIZE=.*/BROWSER_POOL_SIZE=20/' "$T/ENVFILE"
+  sed -i 's/^MemoryMax=.*/MemoryMax=1234M/' "$T/UNIT"
+  sed -i '/^MAX_TIMEOUT=/d' "$T/ENVFILE"
   : > "$STUB_LOG"
-  "$T/MANAGER" update
+  STUB_NOW=20260101-000000 "$T/MANAGER" update
   grep -Fqx 'FS_VERSION=vTest' "$T/CONFIG"
+  [[ "$(<"$T/BIN")" == 'binary vTest' && ! -e "$T/BIN.new" ]]
+  grep -Fqx 'BROWSER_POOL_SIZE=20' "$T/ENVFILE"
+  grep -Fqx 'MAX_TIMEOUT=90s' "$T/ENVFILE"
+  grep -Fqx 'MemoryMax=1234M' "$T/UNIT"
+  [[ "$(<"$T/BACKUPS/20260101-000000-0.10.0/flaresolverr-go")" == 'binary v0.10.0' ]]
   [[ "$(grep -E '^(download |systemctl restart |systemd-run |curl -fsS )' "$STUB_LOG")" == 'download vTest
+curl -fsS --max-time 4 http://127.0.0.1:8191/health
+curl -fsS --max-time 4 http://127.0.0.1:8191/health
 systemctl restart flaresolverr-go
 curl -fsS --max-time 4 http://127.0.0.1:8191/health' ]]
+  if STUB_HEALTH="$BUSY_A" "$T/MANAGER" wait-idle 1; then exit 1; fi
+
+  # Updating again adds no backup; rollback restores the old binary.
+  STUB_NOW=20260101-000001 "$T/MANAGER" update
+  [[ "$(ls "$T/BACKUPS")" == 20260101-000000-0.10.0 ]]
+  "$T/MANAGER" rollback
+  [[ "$(<"$T/BIN")" == 'binary v0.10.0' ]]
+  grep -Fqx 'FS_VERSION=v0.10.0' "$T/CONFIG"
+
+  # A version that does not start is replaced by the backup, and the update reports failure.
+  cp "$T/bin/systemctl" "$T/systemctl.orig"
+  sed -i '2a [[ "$*" != "restart flaresolverr-go" || "$(<"$T/BIN")" != "binary vTest" ]] || exit 1' "$T/bin/systemctl"
+  if STUB_NOW=20260101-000002 "$T/MANAGER" update 2>"$T/stderr"; then exit 1; fi
+  grep -Fq 'Update failed; restored the previous version' "$T/stderr"
+  [[ "$(<"$T/BIN")" == 'binary v0.10.0' ]]
+  grep -Fqx 'FS_VERSION=v0.10.0' "$T/CONFIG"
+  mv "$T/systemctl.orig" "$T/bin/systemctl"
+  "$T/MANAGER" apply-tuning
+  grep -Fqx 'BROWSER_POOL_SIZE=2' "$T/ENVFILE"
+  grep -Fqx 'MemoryMax=3500M' "$T/UNIT"
 
   # Preserve an existing proxy while pending. An inactive daemon starts immediately.
   sed -i 's|^PROXY_URL=.*|PROXY_URL=http://proxy.test:8080|' "$T/ENVFILE"

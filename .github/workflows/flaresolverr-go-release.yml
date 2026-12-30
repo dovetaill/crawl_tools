@@ -1,0 +1,29 @@
+name: FlareSolverr-Go release
+
+# Push the tag flaresolverr-go-<FS_RELEASE> to build and publish the binaries that
+# install_flaresolverr_go.sh and "flaresolverr-go.sh update" download.
+on:
+  push:
+    tags:
+      - "flaresolverr-go-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches the version pinned by the installer
+        run: test "$GITHUB_REF_NAME" = "flaresolverr-go-$(sed -n 's/^FS_RELEASE="\(.*\)"$/\1/p' install_flaresolverr_go.sh)"
+      - name: Installer contract tests
+        run: bash tests/install_flaresolverr_go_test.sh
+      - name: Build and compare with the pinned checksums
+        run: bash build_flaresolverr_go.sh dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "FlareSolverr-Go ${GITHUB_REF_NAME#flaresolverr-go-}"
+          --notes "Upstream https://github.com/Rorqualx/flaresolverr-go (MIT) with the patch in patches/flaresolverr-go/. See README section 13.7."

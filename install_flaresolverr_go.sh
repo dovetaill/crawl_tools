@@ -2,7 +2,9 @@
 # Native FlareSolverr-Go installer for Debian 12/13 and Ubuntu 22.04/24.04.
 set -Eeuo pipefail
 
-FS_RELEASE="v0.11.1"
+# Our release: upstream v0.11.1 + patches/flaresolverr-go/v0.11.1-p1.patch, built by build_flaresolverr_go.sh.
+# Keep version and checksums identical to manage_flaresolverr_go.sh (checked by the tests).
+FS_RELEASE="v0.11.1-p1"
 DEFAULT_USER="niuniu"
 DEFAULT_PORT="52783"
 BRANCH="master"
@@ -28,8 +30,9 @@ INSTALLER="/usr/local/lib/flaresolverr-go/install_flaresolverr_go.sh"
 MANAGER="/usr/local/sbin/flaresolverr-go.sh"
 NODE_FILE="/root/flaresolverr-go-node.txt"
 
-SHA_AMD64="abbb6d6cd40cff6a88aa3938cea82b9131f847322469e2359f181fa9e550a0c1"
-SHA_ARM64="59b11e0ff9a2724662c3ca1b865b8b555d5012c3b7976028e383a6033a8ec920"
+SHA_AMD64="a8babcd0d9d7f4122032935633089fb679c8ebecf632c72924ff4968636952e3"
+SHA_ARM64="519438613b627bb278f3bb7e18373509116f2fa86c528cb3fbeeed056ee5a296"
+RELEASE_URL="https://github.com/dovetaill/crawl_tools/releases/download/flaresolverr-go-$FS_RELEASE"
 
 log(){ echo "[flaresolverr-go] $*"; }
 die(){ echo "[flaresolverr-go] ERROR: $*" >&2; exit 1; }
@@ -164,11 +167,11 @@ if [[ ! -r /etc/os-release ]]; then die "Cannot identify Linux distribution."; f
 ARCH="$(uname -m)"
 case "$ARCH" in
   x86_64|amd64)
-    ASSET="flaresolverr-go_0.11.1_linux_amd64.tar.gz"
+    ASSET="flaresolverr-go_${FS_RELEASE#v}_linux_amd64"
     SHA="$SHA_AMD64"
     ;;
   aarch64|arm64)
-    ASSET="flaresolverr-go_0.11.1_linux_arm64.tar.gz"
+    ASSET="flaresolverr-go_${FS_RELEASE#v}_linux_arm64"
     SHA="$SHA_ARM64"
     ;;
   *)
@@ -217,7 +220,7 @@ else
   fi
 fi
 [[ -n "$BROWSER_BIN" && -x "$BROWSER_BIN" ]] || die "Chromium/Chrome executable was not found after package installation."
-for cmd in curl nginx htpasswd Xvfb xauth ss sha256sum tar python3; do
+for cmd in curl nginx htpasswd Xvfb xauth ss sha256sum python3; do
   command -v "$cmd" >/dev/null 2>&1 || die "Required command not found: $cmd"
 done
 
@@ -227,15 +230,10 @@ fi
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-URL="https://github.com/Rorqualx/flaresolverr-go/releases/download/$FS_RELEASE/$ASSET"
-log "Downloading upstream $FS_RELEASE ($ASSET)"
-curl -fL --retry 3 --connect-timeout 20 "$URL" -o "$TMP/$ASSET"
+log "Downloading $FS_RELEASE ($ASSET)"
+curl -fL --retry 3 --connect-timeout 20 "$RELEASE_URL/$ASSET" -o "$TMP/$ASSET"
 echo "$SHA  $TMP/$ASSET" | sha256sum -c -
-mkdir "$TMP/unpack"
-tar -xzf "$TMP/$ASSET" -C "$TMP/unpack"
-FOUND="$(find "$TMP/unpack" -type f -name flaresolverr -print -quit)"
-[[ -n "$FOUND" ]] || die "Release archive did not contain the flaresolverr executable."
-install -m 0755 "$FOUND" "$BIN.new"
+install -m 0755 "$TMP/$ASSET" "$BIN.new"
 mv -f "$BIN.new" "$BIN"
 
 getent group "$APP_GROUP" >/dev/null || groupadd --system "$APP_GROUP"
