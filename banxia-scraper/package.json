@@ -1,0 +1,19 @@
+{
+  "name": "banxia-scraper",
+  "version": "1.0.0",
+  "private": true,
+  "description": "半夏小说网（banxia.tw）浏览器自动化抓取示例：自动通过 ALTCHA 验证，解析目录并保存章节正文",
+  "main": "scrape.js",
+  "type": "commonjs",
+  "scripts": {
+    "list": "node scrape.js 141896 --list",
+    "demo": "node scrape.js 141896 --limit 2",
+    "start": "node scrape.js 141896"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "playwright-core": "^1.66.1"
+  }
+}

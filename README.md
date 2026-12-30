@@ -571,3 +571,29 @@ sudo ss -lntp | grep -E '8191|52783'
 1. 更新补丁，编写同名的发布说明 `patches/flaresolverr-go/<版本>.md`，并修改两个脚本中的版本号；运行 `bash build_flaresolverr_go.sh dist`（可复现构建，会校验上游提交、打补丁、测试并构建 amd64 / arm64），把输出的 SHA256 写入两个脚本后再次运行，直至通过。
 2. 提交后推送标签 `flaresolverr-go-<版本>`，GitHub Actions 重新构建，校验和一致才会发布。
 3. 在单个节点验证后，再把提交推送到 `master`：从此新安装与所有节点的更新都使用该版本。
+
+---
+
+## 14. 站点专用扩展：半夏小说 ALTCHA + 滑块（banxia-scraper）
+
+`banxia-scraper/` 是针对 `https://www.banxia.tw/` 的独立 Playwright 抓取器，不依赖 FlareSolverr-Go，也不修改上面第 13 节的代理服务。它解决的是 FlareSolverr-Go 无法覆盖的两点：
+
+1. 数据中心 / VPS 出口在 ALTCHA 之后还会下发一个 `403 滑动验证` 页面；FlareSolverr-Go 原生不会拖动这个滑块，默认 `request.get` 也可能在 ALTCHA 完成前就返回 `403 Verification`。
+2. 目录页章节链接使用运行时混淆脚本（`javascript:;` + `atob`/异或），章节页正文也由反自动化脚本在浏览器内解密。
+
+脚本用系统 Chromium（无头即可）自己执行 ALTCHA、拖滑块、解析混淆目录并读取解密后的正文。已在 Debian 13 VPS 上实测：
+
+- 环境：Node v22.24.0（便携版）、Chromium 156.0.8078.129、无桌面/Xvfb。
+- `node scrape.js --list 141896`：约 2–5 秒，解析 26 章。
+- `node scrape.js 141896`：约 48 秒，26/26 章成功，0 失败。
+
+使用（在 Debian 上，先按 `banxia-scraper/README.md` 安装便携 Node 和 Chromium）：
+
+```bash
+cd /opt/banxia-scraper
+export PATH=/opt/banxia-scraper/node/bin:$PATH
+node scrape.js --list 141896
+node scrape.js 141896
+```
+
+`--executable-path /usr/bin/chromium` 可手动指定浏览器；Linux 下脚本会自动添加 `--no-sandbox --disable-dev-shm-usage --disable-gpu`。完整说明、输出格式和排错见 `banxia-scraper/README.md`。
